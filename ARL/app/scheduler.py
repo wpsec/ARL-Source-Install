@@ -643,6 +643,11 @@ def run_forever():
         except Exception as e:
             logger.exception("orphan domain deep recovery failed: {}".format(e))
 
+        try:
+            celerytask.recover_expired_worker_executions()
+        except Exception:
+            logger.exception("expired worker execution recovery failed")
+
         # logger.debug(time.time())
         # sleep 时间不能超过60S，Github 里的任务可能运行不了。
         # 休眠58秒后继续下一轮调度检查

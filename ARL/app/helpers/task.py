@@ -797,6 +797,7 @@ def restart_task(task_id):
         "sync_status",
         "stop_reason",
         "interrupted",
+        "worker_execution",
         "last_error",
         "error_logs",
         "waf_skip_summary",

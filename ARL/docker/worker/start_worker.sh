@@ -101,16 +101,14 @@ recovery_guard = celerytask._collect_live_task_recovery_guard(
 live_task_id_set = set(recovery_guard.get("task_id_set") or set())
 inspect_ok = bool(recovery_guard.get("live_ok"))
 inspect_trusted = bool(recovery_guard.get("trusted"))
+active_reply_worker_set = recovery_guard["active_reply_worker_set"]
 inspect_reply_workers = int(recovery_guard.get("reply_worker_count", 0) or 0)
 broker_consumer_total = int(recovery_guard.get("consumer_total", 0) or 0)
-if inspect_trusted:
-    interrupted_result = utils.recover_interrupted_tasks_on_worker_start(live_task_id_set=live_task_id_set)
-else:
-    interrupted_result = {
-        "task": 0,
-        "github_task": 0,
-        "live_skip": 0,
-    }
+interrupted_result = utils.recover_interrupted_tasks_on_worker_start(
+    live_task_id_set=live_task_id_set,
+    active_reply_worker_set=active_reply_worker_set,
+    observed_at=recovery_guard["observed_at"],
+)
 requeue_waiting_result = celerytask.requeue_orphan_waiting_tasks_on_worker_start()
 orphan_waiting_result = celerytask.recover_orphan_waiting_tasks_on_worker_start()
 orphan_domain_deep_result = celerytask.recover_orphan_domain_deep_tasks_on_worker_start()
@@ -130,9 +128,10 @@ orphan_domain_deep_failed = int((orphan_domain_deep_result or {}).get("failed", 
 orphan_icp_requeued = int((orphan_icp_result or {}).get("requeued", 0) or 0)
 orphan_icp_failed = int((orphan_icp_result or {}).get("failed", 0) or 0)
 print(
-    "recover interrupted tasks inspect_ok={} inspect_trusted={} inspect_reply_workers={} broker_consumer_total={} task={} github_task={} live_skip={} requeue_waiting_task={} requeue_waiting_github_task={} orphan_waiting_task={} orphan_waiting_github_task={} orphan_domain_deep_requeued={} orphan_domain_deep_failed={} orphan_icp_requeued={} orphan_icp_failed={}".format(
+    "recover interrupted tasks inspect_ok={} inspect_trusted={} active_reply_workers={} inspect_reply_workers={} broker_consumer_total={} task={} github_task={} live_skip={} requeue_waiting_task={} requeue_waiting_github_task={} orphan_waiting_task={} orphan_waiting_github_task={} orphan_domain_deep_requeued={} orphan_domain_deep_failed={} orphan_icp_requeued={} orphan_icp_failed={}".format(
         int(inspect_ok),
         int(inspect_trusted),
+        len(active_reply_worker_set),
         inspect_reply_workers,
         broker_consumer_total,
         task_count,

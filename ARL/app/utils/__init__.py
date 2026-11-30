@@ -937,31 +937,61 @@ def mark_task_interrupted(signum):
         logger.warning("mark_task_interrupted error {}".format(e))
 
 
+_WORKER_EXECUTION_TIMEOUT_SEC = 180
+_WORKER_EXECUTION_COLLECTIONS = ("task", "github_task")
+
+
+def _expired_worker_execution_query(collection, cutoff_ts):
+    query = {
+        "status": {"$nin": ["waiting"] + list(TASK_TERMINAL_STATUSES)},
+        "start_time": {"$type": "string", "$nin": ["", "-"]},
+        "worker_execution.id": {"$type": "string", "$ne": ""},
+        "worker_execution.owner": {"$type": "string", "$ne": ""},
+        "worker_execution.celery_id": {"$type": "string", "$nin": [""]},
+        "worker_execution.heartbeat_ts": {"$gt": 0, "$lte": cutoff_ts},
+    }
+    if collection == "task":
+        # 深度阶段已接手的记录由自己的恢复流程处理。
+        query["deep_scan.status"] = {"$nin": ["pending", "queued", "running"]}
+    return query
+
+
+def has_expired_worker_execution():
+    cutoff_ts = int(time.time()) - _WORKER_EXECUTION_TIMEOUT_SEC
+    return any(
+        conn_db(collection).find_one(
+            _expired_worker_execution_query(collection, cutoff_ts), {"_id": 1}
+        )
+        for collection in _WORKER_EXECUTION_COLLECTIONS
+    )
+
+
 def recover_interrupted_tasks_on_worker_start(
     reason="worker restarted before task finished",
     max_logs=20,
     live_task_id_set=None,
+    active_reply_worker_set=None,
+    observed_at=None,
+    stage="worker_bootstrap",
 ):
-    """
-    Worker 启动时恢复中断任务，避免任务长期卡在中间状态。
+    """仅恢复归属 worker 已确认没有对应活跃消息的过期执行。"""
+    result = dict.fromkeys(_WORKER_EXECUTION_COLLECTIONS, 0)
+    if live_task_id_set is None or not active_reply_worker_set or observed_at is None:
+        return result
 
-    恢复规则：
-    - 仅处理已开始但未进入终态的任务
-    - waiting/done/stop/error 状态不会被覆盖
-    - 恢复为 error，避免 ACK 已丢失但任务再次显示为 waiting 的假象
-    """
     logger = get_logger()
     now = curr_date()
+    cutoff_ts = observed_at - _WORKER_EXECUTION_TIMEOUT_SEC
     safe_max_logs = max(1, int(max_logs))
-    live_ids = {
+    live_ids = sorted({
         str(item or "").strip()
-        for item in list(live_task_id_set or [])
+        for item in live_task_id_set
         if str(item or "").strip()
-    }
+    })
 
     detail = {
         "time": now,
-        "stage": "worker_bootstrap",
+        "stage": stage,
         "message": reason,
     }
     update = {
@@ -972,6 +1002,7 @@ def recover_interrupted_tasks_on_worker_start(
             "interrupted": True,
             "last_error": detail,
         },
+        "$unset": {"worker_execution.id": ""},
         "$push": {
             "error_logs": {
                 "$each": [detail],
@@ -979,41 +1010,29 @@ def recover_interrupted_tasks_on_worker_start(
             }
         }
     }
-    query = {
-        "status": {"$nin": ["waiting"] + list(TASK_TERMINAL_STATUSES)},
-        "start_time": {"$nin": ["", "-"]},
-    }
-    if live_ids:
-        query["$or"] = [
-            {"celery_id": {"$in": ["", None]}},
-            {"celery_id": {"$nin": list(live_ids)}},
-        ]
-
-    result = {
-        "task": 0,
-        "github_task": 0,
-    }
     if live_ids:
         result["live_skip"] = len(live_ids)
-    for collection in ["task", "github_task"]:
+    for collection in _WORKER_EXECUTION_COLLECTIONS:
+        # 原子撤销旧执行的写入凭据，且只处理检查前已经过期的心跳。
+        query = _expired_worker_execution_query(collection, cutoff_ts)
+        query["worker_execution.owner"]["$in"] = sorted(active_reply_worker_set)
+        if live_ids:
+            query["worker_execution.celery_id"]["$nin"].extend(live_ids)
+            query["celery_id"] = {"$nin": live_ids}
         try:
             db_result = conn_db(collection).update_many(query, update)
             result[collection] = int(db_result.modified_count or 0)
-        except Exception as e:
+        except Exception as exc:
             logger.warning(
-                "recover_interrupted_tasks_on_worker_start failed collection:{} error:{}".format(
-                    collection, e
-                )
+                "recover interrupted tasks failed collection:%s error:%s",
+                collection, safe_error_text(exc),
             )
 
     if result["task"] or result["github_task"]:
         logger.warning(
-            "recover interrupted tasks on worker start task:{} github_task:{} live_skip:{} reason:{}".format(
-                result["task"], result["github_task"], int(result.get("live_skip", 0) or 0), reason
-            )
+            "recover interrupted tasks stage:%s task:%s github_task:%s live_skip:%s reason:%s",
+            stage, result["task"], result["github_task"], result.get("live_skip", 0), reason,
         )
-    else:
-        logger.info("recover interrupted tasks on worker start no stale task found")
 
     return result
 

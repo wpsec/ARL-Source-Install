@@ -6,6 +6,8 @@ import threading
 import time
 import requests
 from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from urllib.parse import urlparse
 from app.config import Config
 from pymongo import MongoClient
@@ -410,6 +412,9 @@ class ConnMongo(object):
         return cls.instance
 
 
+_worker_execution = ContextVar("worker_execution", default=None)
+
+
 class CachedCollectionProxy(object):
     """
     MongoDB Collection 代理
@@ -438,10 +443,32 @@ class CachedCollectionProxy(object):
         "save",
         "find_and_modify",
     }
+    FILTERED_UPDATE_METHODS = {"update_one", "update_many", "replace_one",
+                               "find_one_and_update", "find_one_and_replace"}
 
     def __init__(self, collection_name, collection_obj):
         self.collection_name = collection_name
         self.collection_obj = collection_obj
+
+    @contextmanager
+    def bind_worker_execution(self, task_id, execution_id, celery_id):
+        token = _worker_execution.set((self.collection_name, task_id, execution_id, celery_id))
+        try:
+            yield
+        finally:
+            _worker_execution.reset(token)
+
+    def _worker_owned_filter(self, query, execution):
+        collection, task_id, execution_id, celery_id = execution
+        if self.collection_name != collection or not isinstance(query, dict):
+            return query
+        if query.get("_id") == task_id or ("_id" not in query and query.get("celery_id") == celery_id):
+            return {**query, "worker_execution.id": execution_id}
+        return query
+
+    def refresh_worker_execution_heartbeat(self, query, heartbeat_ts):
+        # 心跳只写内部字段，避免周期性清掉任务列表缓存。
+        return self.collection_obj.update_one(query, {"$max": {"worker_execution.heartbeat_ts": heartbeat_ts}})
 
     def _invalidate_collection_list_cache(self):
         """
@@ -458,6 +485,12 @@ class CachedCollectionProxy(object):
         target = getattr(self.collection_obj, item)
         if item in self.WRITE_METHODS and callable(target):
             def _wrapped(*args, **kwargs):
+                execution = _worker_execution.get()
+                if execution is not None and item in self.FILTERED_UPDATE_METHODS:
+                    if args:
+                        args = (self._worker_owned_filter(args[0], execution), *args[1:])
+                    elif "filter" in kwargs:
+                        kwargs["filter"] = self._worker_owned_filter(kwargs["filter"], execution)
                 result = target(*args, **kwargs)
                 self._invalidate_collection_list_cache()
                 return result

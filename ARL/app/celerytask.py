@@ -14,7 +14,9 @@ Celery 异步任务调度模块
 import signal
 import time
 import traceback
+from contextlib import nullcontext
 from datetime import timedelta
+from threading import Event, Thread
 from bson import ObjectId
 from app.config import Config, refresh_runtime_config_best_effort
 from celery import Celery, platforms
@@ -110,6 +112,7 @@ platforms.C_FORCE_ROOT = True
 
 _WAITING_ORPHAN_QUEUE_SET = ("arltask", "arlheavy", "arlip", "arlweb", "arlgithub")
 _WAITING_ORPHAN_GRACE_SEC = 90
+_WORKER_EXECUTION_HEARTBEAT_SEC = 30
 _ICP_RECOVERY_CLAIM_SEC = 300
 _DOMAIN_DEEP_MAX_RECOVERIES = 3
 
@@ -222,10 +225,14 @@ def _collect_live_celery_task_snapshot(timeout_sec=1.5):
     返回：
     - task_id_set: 当前存活任务 id 集合
     - reply_worker_set: 有响应的 worker 名称集合
+    - active_reply_worker_set: 回复运行中任务查询的 worker 名称集合
+    - observed_at: 开始查询的时间戳
     - ok: inspect 调用是否成功
     """
     live_task_id_set = set()
     reply_worker_set = set()
+    active_reply_worker_set = set()
+    observed_at = int(time.time())
 
     try:
         inspect = celery.control.inspect(timeout=timeout_sec)
@@ -239,21 +246,28 @@ def _collect_live_celery_task_snapshot(timeout_sec=1.5):
         return {
             "task_id_set": live_task_id_set,
             "reply_worker_set": reply_worker_set,
+            "active_reply_worker_set": active_reply_worker_set,
+            "observed_at": observed_at,
             "ok": False,
         }
 
-    for result in result_list:
+    for index, result in enumerate(result_list):
         if not isinstance(result, dict):
             continue
         for worker_name, task_items in result.items():
             worker_name = str(worker_name or "").strip()
+            task_ids = _extract_live_task_ids(task_items)
             if worker_name:
                 reply_worker_set.add(worker_name)
-            live_task_id_set |= _extract_live_task_ids(task_items)
+                if index == 0 and isinstance(task_items, list) and len(task_ids) == len(task_items):
+                    active_reply_worker_set.add(worker_name)
+            live_task_id_set |= task_ids
 
     return {
         "task_id_set": live_task_id_set,
         "reply_worker_set": reply_worker_set,
+        "active_reply_worker_set": active_reply_worker_set,
+        "observed_at": observed_at,
         "ok": True,
     }
 
@@ -472,7 +486,24 @@ def _collect_live_task_recovery_guard(timeout_sec=1.5, queue_names=None):
         consumer_count_map=consumer_count_map,
     )
     guard["task_id_set"] = set(snapshot.get("task_id_set") or set())
+    guard["active_reply_worker_set"] = snapshot["active_reply_worker_set"]
+    guard["observed_at"] = snapshot["observed_at"]
     return guard
+
+
+def recover_expired_worker_executions():
+    if not utils.has_expired_worker_execution():
+        return
+
+    snapshot = _collect_live_celery_task_snapshot()
+    if snapshot["ok"]:
+        utils.recover_interrupted_tasks_on_worker_start(
+            reason="worker heartbeat expired before task finished",
+            live_task_id_set=snapshot["task_id_set"],
+            active_reply_worker_set=snapshot["active_reply_worker_set"],
+            observed_at=snapshot["observed_at"],
+            stage="worker_recovery",
+        )
 
 
 def _guess_waiting_task_dispatch_ts(item):
@@ -1755,13 +1786,7 @@ def recover_orphan_icp_tasks_on_worker_start(
 
 
 def _mark_task_started_best_effort(action, data):
-    """
-    任务刚被 Celery 消费时，尽早从 waiting 切换为 running。
-
-    背景：
-    - task_acks_late=True 只能保证 broker 侧不提前丢消息，但 DB 状态仍可能短暂停留在 waiting。
-    - 先标记 running 后，UI 能更快反映“已被 worker 接手”，后续中断恢复也更准确。
-    """
+    """在开始执行时将状态和执行归属一起写入任务记录。"""
     if not isinstance(data, dict):
         return
 
@@ -1775,21 +1800,61 @@ def _mark_task_started_best_effort(action, data):
         collection = "github_task"
 
     try:
-        query = {"_id": ObjectId(task_id), "status": "waiting"}
-        update = {"$set": {"status": "running", "start_time": utils.curr_date()}}
-        result = utils.conn_db(collection).update_one(query, update)
-        if int(result.modified_count or 0) > 0:
-            logger.info(
-                "mark task started collection:{} task_id:{} action:{}".format(
-                    collection, task_id, action
-                )
-            )
-    except Exception as e:
-        logger.warning(
-            "mark task started failed collection:{} task_id:{} action:{} error:{}".format(
-                collection, task_id, action, e
-            )
+        object_id = ObjectId(task_id)
+        request = getattr(getattr(celery, "current_task", None), "request", None)
+        owner = str(getattr(request, "hostname", "") or "").strip()
+        celery_id = str(getattr(request, "id", "") or "").strip()
+        fields = {"status": "running", "start_time": utils.curr_date()}
+        if owner and celery_id:
+            fields["worker_execution"] = {
+                "id": str(ObjectId()),
+                "owner": owner,
+                "celery_id": celery_id,
+                "heartbeat_ts": int(time.time()),
+            }
+        task_store = utils.conn_db(collection)
+        result = task_store.update_one(
+            {"_id": object_id, "status": "waiting"}, {"$set": fields}
         )
+        if not result.modified_count:
+            # 深度阶段、同步和 AI 后处理共享任务记录；它们不参与主任务领取。
+            if owner and celery_id and action in (
+                CeleryAction.DOMAIN_TASK, CeleryAction.IP_TASK, CeleryAction.RUN_RISK_CRUISING,
+                CeleryAction.FOFA_TASK, CeleryAction.ASSET_SITE_UPDATE, CeleryAction.ADD_ASSET_SITE_TASK,
+                CeleryAction.ASSET_WIH_UPDATE, CeleryAction.GITHUB_TASK_TASK, CeleryAction.GITHUB_TASK_MONITOR,
+            ):
+                item = task_store.find_one({"_id": object_id}, {"status": 1, "worker_execution.id": 1})
+                if (not item or TaskStatus.is_terminal(item.get("status"))
+                        or (item.get("worker_execution") or {}).get("id")):
+                    return False
+            return
+
+        logger.info("mark task started collection:%s task_id:%s action:%s", collection, task_id, action)
+        if "worker_execution" in fields:
+            return task_store, {
+                "_id": object_id,
+                "worker_execution.id": fields["worker_execution"]["id"],
+                "worker_execution.celery_id": celery_id,
+                "status": {"$nin": ["waiting", *TaskStatus.TERMINAL]},
+            }
+    except Exception as exc:
+        logger.warning(
+            "mark task started failed collection:%s task_id:%s action:%s error:%s",
+            collection, task_id, action, safe_error_text(exc),
+        )
+
+
+def _refresh_worker_execution(stop, task_store, query):
+    while not stop.wait(_WORKER_EXECUTION_HEARTBEAT_SEC):
+        try:
+            result = task_store.refresh_worker_execution_heartbeat(query, int(time.time()))
+            if not result.matched_count:
+                return
+        except Exception as exc:
+            logger.warning(
+                "refresh worker execution failed task_id:%s error:%s",
+                query["_id"], safe_error_text(exc),
+            )
 
 
 def _should_skip_stale_task_message(action, data):
@@ -1942,25 +2007,49 @@ def run_task(options):
     if _should_skip_stale_task_message(action=action, data=data):
         return
 
-    # 任务被 worker 实际消费后，先做一次“waiting -> running”兜底状态切换。
-    _mark_task_started_best_effort(action=action, data=data)
-    
-    try:
-        # 根据 action 获取对应的处理函数
-        fun = action_map.get(action)
-        if fun:
-            fun(data)
-        else:
-            logger.warning("not found {} action".format(action))
-    except Exception as e:
-        logger.exception(e)
-        task_id = str(data.get("task_id", "") or "").strip() if isinstance(data, dict) else ""
-        utils.append_task_error(
-            task_id=task_id,
-            error=e,
-            stage="celery_action:{}".format(action),
-            traceback_text=traceback.format_exc(),
+    execution = _mark_task_started_best_effort(action=action, data=data)
+    if execution is False:
+        logger.info("skip task message after execution claim task_id:%s action:%s", data.get("task_id"), action)
+        return
+
+    heartbeat_stop = None
+    execution_scope = nullcontext()
+    if execution:
+        task_store, execution_query = execution
+        execution_scope = task_store.bind_worker_execution(
+            execution_query["_id"],
+            execution_query["worker_execution.id"],
+            execution_query["worker_execution.celery_id"],
         )
+        heartbeat_stop = Event()
+        try:
+            Thread(
+                target=_refresh_worker_execution,
+                args=(heartbeat_stop, *execution),
+                daemon=True,
+            ).start()
+        except RuntimeError as exc:
+            logger.warning("start worker execution heartbeat failed: %s", safe_error_text(exc))
+
+    with execution_scope:
+        try:
+            fun = action_map.get(action)
+            if fun:
+                fun(data)
+            else:
+                logger.warning("not found {} action".format(action))
+        except Exception as e:
+            logger.exception(e)
+            task_id = str(data.get("task_id", "") or "").strip() if isinstance(data, dict) else ""
+            utils.append_task_error(
+                task_id=task_id,
+                error=e,
+                stage="celery_action:{}".format(action),
+                traceback_text=traceback.format_exc(),
+            )
+        finally:
+            if heartbeat_stop is not None:
+                heartbeat_stop.set()
 
     elapsed = time.time() - start_time
     logger.info("end {} elapsed: {}".format(action, elapsed))
