@@ -21,6 +21,7 @@ from app.services.dns_query import (
 from app.services.searchEngines import search_engines
 from app.services.task_pipeline import TaskPipeline
 from app.services.task_result_write_service import TaskResultWriteService
+from app.services.ip_port_info_store import iter_hydrated_ip_documents
 from app.services.asset_pivot_stage_services import (
     certificate_identity,
     domain_log_summary,
@@ -1143,6 +1144,7 @@ class DomainNetworkStageService(object):
                     "ip": 1,
                     "domain": 1,
                     "port_info": 1,
+                    "_port_info_storage": 1,
                     "os_info": 1,
                     "cdn_name": 1,
                 },
@@ -1155,7 +1157,7 @@ class DomainNetworkStageService(object):
             )
             return 0
 
-        for item in cursor:
+        for item in iter_hydrated_ip_documents("ip", cursor):
             if not isinstance(item, dict) or not str(item.get("ip") or "").strip():
                 continue
             ports = []
@@ -1219,12 +1221,17 @@ class DomainNetworkStageService(object):
         for ip_info_obj in ip_info_list:
             ip_info = ip_info_obj.dump_json(flag=False)
             ip_info["task_id"] = task.task_id
-            _task_result_writer(task).update_one(
-                "ip",
-                {"task_id": task.task_id, "ip": ip_info_obj.ip},
-                {"$set": ip_info},
-                upsert=True,
-            )
+            writer = _task_result_writer(task)
+            save_ip_info = getattr(writer, "save_ip_info", None)
+            if callable(save_ip_info):
+                save_ip_info(ip_info)
+            else:
+                writer.update_one(
+                    "ip",
+                    {"task_id": task.task_id, "ip": ip_info_obj.ip},
+                    {"$set": ip_info},
+                    upsert=True,
+                )
 
         task.ip_info_list.extend(ip_info_list)
         return ip_info_list
@@ -1493,12 +1500,17 @@ class DomainNetworkStageService(object):
         for ip_info_obj in fake_ip_info_list:
             ip_info = ip_info_obj.dump_json(flag=False)
             ip_info["task_id"] = task.task_id
-            _task_result_writer(task).update_one(
-                "ip",
-                {"task_id": task.task_id, "ip": ip_info_obj.ip},
-                {"$set": ip_info},
-                upsert=True,
-            )
+            writer = _task_result_writer(task)
+            save_ip_info = getattr(writer, "save_ip_info", None)
+            if callable(save_ip_info):
+                save_ip_info(ip_info)
+            else:
+                writer.update_one(
+                    "ip",
+                    {"task_id": task.task_id, "ip": ip_info_obj.ip},
+                    {"$set": ip_info},
+                    upsert=True,
+                )
 
     def run_save_service_info(self):
         task = self.task

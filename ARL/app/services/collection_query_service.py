@@ -14,6 +14,11 @@ from bson.objectid import ObjectId
 from app.config import Config
 from app.utils import conn_db as conn
 from app.utils.cache import build_cache_key, cached_call
+from app.services.ip_port_info_store import (
+    _contains_port_filter,
+    hydrate_ip_documents,
+    query_ip_documents,
+)
 
 DEFAULT_QUERY_FIELD_NAMES = {"page", "size", "order", "_refresh"}
 EQUAL_FIELDS = {"task_id", "task_tag", "ip_type", "scope_id", "type", "classification"}
@@ -277,15 +282,30 @@ def build_collection_data(args, collection, item_builder, query_serializer):
                 task_name_query = {"task_id": {"$in": get_task_ids_by_name(task_name)}}
             query = {"$and": [query, task_name_query]} if query else task_name_query
 
-        result = conn(collection).find(query).sort(orderby_list).skip(size * (page - 1)).limit(size)
-        if query:
-            count = conn(collection).count_documents(query)
-        elif Config.API_USE_ESTIMATED_COUNT:
-            count = conn(collection).estimated_document_count()
+        has_port_filter = collection in {"ip", "asset_ip"} and _contains_port_filter(query)
+        if has_port_filter:
+            items_source, count = query_ip_documents(
+                collection,
+                query,
+                orderby_list,
+                size * (page - 1),
+                size,
+            )
         else:
-            count = conn(collection).count_documents({})
+            result = conn(collection).find(query).sort(orderby_list).skip(size * (page - 1)).limit(size)
+            if query:
+                count = conn(collection).count_documents(query)
+            elif Config.API_USE_ESTIMATED_COUNT:
+                count = conn(collection).estimated_document_count()
+            else:
+                count = conn(collection).count_documents({})
 
-        items = item_builder(result)
+            if collection in {"ip", "asset_ip"}:
+                items_source = hydrate_ip_documents(collection, list(result))
+            else:
+                items_source = result
+
+        items = item_builder(items_source)
         serialized_query = query_serializer(query)
 
         return {

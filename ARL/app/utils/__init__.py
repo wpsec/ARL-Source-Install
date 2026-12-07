@@ -13,7 +13,7 @@ import re
 import sys
 import hashlib
 import socket
-import time
+import time as _time
 from concurrent.futures import ThreadPoolExecutor
 from bson import ObjectId
 from urllib.parse import urlparse
@@ -898,7 +898,7 @@ def mark_task_interrupted(signum):
                 "stop_reason": reason,
                 "deep_scan.status": "pending",
                 "deep_scan.celery_id": "",
-                "deep_scan.dispatch_ts": int(time.time()),
+                "deep_scan.dispatch_ts": int(_time.time()),
                 "deep_scan.recovery_at": now_text,
                 "deep_scan.interrupted_at": now_text,
                 "deep_scan.interruption_reason": reason,
@@ -957,7 +957,7 @@ def _expired_worker_execution_query(collection, cutoff_ts):
 
 
 def has_expired_worker_execution():
-    cutoff_ts = int(time.time()) - _WORKER_EXECUTION_TIMEOUT_SEC
+    cutoff_ts = int(_time.time()) - _WORKER_EXECUTION_TIMEOUT_SEC
     return any(
         conn_db(collection).find_one(
             _expired_worker_execution_query(collection, cutoff_ts), {"_id": 1}

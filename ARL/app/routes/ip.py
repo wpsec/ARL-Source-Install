@@ -31,6 +31,7 @@ IP 信息包括：
 from bson import ObjectId
 from flask_restx import Resource, Api, reqparse, fields, Namespace
 from app.utils import get_logger, auth
+from app.services.ip_port_info_store import delete_ip_port_data
 from app import utils
 from app.modules import ErrorMsg
 from . import base_query_fields, ARLResource, get_arl_parser
@@ -224,6 +225,7 @@ class DeleteARLIP(ARLResource):
         # 遍历删除每个 IP 记录
         for _id in id_list:
             query = {'_id': ObjectId(_id)}
+            delete_ip_port_data("ip", query)
             utils.conn_db('ip').delete_one(query)
 
         return utils.build_ret(ErrorMsg.Success, {'_id': id_list})

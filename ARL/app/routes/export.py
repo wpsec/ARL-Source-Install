@@ -42,6 +42,7 @@ from app import utils
 from app.config import Config
 from app.modules import CeleryAction, CollectSource
 from app.repositories import DomainRepository, ExportRepository, SiteRepository, TaskRepository
+from app.services.ip_port_info_store import iter_hydrated_ip_documents
 from app.services.config_file_store import ConfigFileStore
 from urllib.parse import quote, urlparse
 
@@ -129,6 +130,7 @@ IP_EXPORT_PROJECTION = {
     "task_id": 1,
     "ip": 1,
     "port_info": 1,
+    "_port_info_storage": 1,
     "geo_city": 1,
     "geo_asn": 1,
     "domain": 1,
@@ -1995,9 +1997,10 @@ def get_ip_data(task_id):
     返回：
         IP数据游标
     """
-    return ExportRepository.find_by_task_id(
+    cursor = ExportRepository.find_by_task_id(
         'ip', task_id, projection=IP_EXPORT_PROJECTION, batch_size=MONGO_EXPORT_BATCH_SIZE
     )
+    return iter_hydrated_ip_documents("ip", cursor, batch_size=MONGO_EXPORT_BATCH_SIZE)
 
 
 def get_site_data(task_id):

@@ -5,6 +5,7 @@ import copy
 import re
 from app.utils import conn_db as conn
 from app import utils
+from app.services.ip_port_info_store import hydrate_ip_documents, write_ip_document
 logger = utils.get_logger()
 
 
@@ -57,6 +58,8 @@ class SyncAsset(object):
     def sync_by_category(self, category):
         dist_collection = 'asset_{}'.format(category)
         for data in conn(category).find({"task_id": self.task_id}):
+            if category == "ip":
+                data = hydrate_ip_documents("ip", [data])[0]
             data_content = data.get(category)
             query = {"scope_id": self.scope_id, category: data_content}
 
@@ -84,7 +87,10 @@ class SyncAsset(object):
                         self.new_asset_map[category].append(copy.deepcopy(data))
                     self.new_asset_counter[category] += 1
 
-                conn(dist_collection).insert_one(data)
+                if category == "ip":
+                    write_ip_document("asset_ip", query, data, upsert=True)
+                else:
+                    conn(dist_collection).insert_one(data)
 
             if old and self.update_flag:
                 curr_date = utils.curr_date_obj()
@@ -97,7 +103,10 @@ class SyncAsset(object):
 
                 logger.debug("sync {}, replace {}  {} -> {}".format(
                     category, data_content, self.task_id, self.scope_id))
-                conn(dist_collection).find_one_and_replace(query, data)
+                if category == "ip":
+                    write_ip_document("asset_ip", query, data, upsert=True)
+                else:
+                    conn(dist_collection).find_one_and_replace(query, data)
 
     def run(self):
         logger.info("start sync {} -> {}".format(self.task_id, self.scope_id))

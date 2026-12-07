@@ -303,7 +303,14 @@ class DeleteARLAssetScope(ARLResource):
                 return utils.build_ret(ErrorMsg.NotFoundScopeID, {"scope_id": scope_id})
 
         # 需要删除的关联表
-        table_list = ["asset_domain", "asset_site", "asset_ip", "scheduler", "asset_wih"]
+        table_list = [
+            "asset_domain",
+            "asset_site",
+            "asset_ip",
+            "asset_ip_port_info",
+            "scheduler",
+            "asset_wih",
+        ]
 
         # 执行删除操作
         for scope_id in scope_id_list:

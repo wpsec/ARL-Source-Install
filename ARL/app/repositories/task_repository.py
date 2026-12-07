@@ -16,6 +16,7 @@ class TaskRepository(object):
         "domain",
         "fileleak",
         "ip",
+        "ip_port_info",
         "service",
         "site",
         "url",

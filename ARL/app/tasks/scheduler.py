@@ -36,6 +36,10 @@ from app.services.wildcardDomain import (
     collect_wildcard_records_from_domains,
     domain_info_hits_wildcard_records,
 )
+from app.services.ip_port_info_store import (
+    iter_hydrated_ip_documents,
+    write_ip_document,
+)
 import time
 import traceback
 # update_job_run 延迟到调用点导入：app.scheduler 模块体内会经 helpers/celerytask
@@ -448,7 +452,11 @@ class IPExecutor(IPTask):
             return
 
         query = {"scope_id": self.scope_id}
-        items = list(utils.conn_db('asset_ip').find(query, {"ip": 1, "port_info": 1}))
+        cursor = utils.conn_db('asset_ip').find(
+            query,
+            {"ip": 1, "port_info": 1, "_port_info_storage": 1},
+        )
+        items = list(iter_hydrated_ip_documents("asset_ip", cursor))
         for item in items:
             self.asset_ip_info_map[item["ip"]] = item
             for port_info in item.get("port_info", []) or []:
@@ -555,8 +563,18 @@ class IPExecutor(IPTask):
                 asset_ip_info["domain"] = []
                 asset_ip_info["save_date"] = curr_date_obj
                 asset_ip_info["update_date"] = curr_date_obj
-                utils.conn_db('asset_ip').insert_one(asset_ip_info)
-                utils.conn_db('ip').insert_one(persisted_ip_info)
+                write_ip_document(
+                    "asset_ip",
+                    {"scope_id": self.scope_id, "ip": curr_ip},
+                    asset_ip_info,
+                    upsert=True,
+                )
+                write_ip_document(
+                    "ip",
+                    {"task_id": self.task_id, "ip": curr_ip},
+                    persisted_ip_info,
+                    upsert=True,
+                )
                 self.asset_ip_info_map[curr_ip] = asset_ip_info
                 for port_info in asset_ip_info.get("port_info", []) or []:
                     port_key = self._asset_port_key(port_info)
@@ -617,12 +635,23 @@ class IPExecutor(IPTask):
                 update_info["update_date"] = utils.curr_date_obj()
                 update_info["port_info"] = updated_port_info
                 query = {"_id": asset_ip_info["_id"]}
-                utils.conn_db('asset_ip').update_one(query, {"$set": update_info})
+                asset_ip_info.update(update_info)
+                write_ip_document(
+                    "asset_ip",
+                    query,
+                    asset_ip_info,
+                    upsert=True,
+                )
 
             if new_port_info_list:
                 # 只是保存新发现的端口
                 persisted_ip_info["port_info"] = new_port_info_list
-                utils.conn_db('ip').insert_one(persisted_ip_info)
+                write_ip_document(
+                    "ip",
+                    {"task_id": self.task_id, "ip": curr_ip},
+                    persisted_ip_info,
+                    upsert=True,
+                )
 
                 new_ip_info_list.append(ip_info)
                 continue

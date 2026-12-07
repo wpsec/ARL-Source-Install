@@ -16,6 +16,7 @@ from flask_restx import Resource, Api, reqparse, fields, Namespace
 from app.utils import conn_db, get_logger, auth
 from . import base_query_fields, ARLResource, get_arl_parser
 from app.services.collection_query_service import get_task_ids_by_name
+from app.services.ip_port_info_store import iter_hydrated_ip_documents
 
 ns = Namespace('service', description="系统服务信息")
 
@@ -38,6 +39,7 @@ base_search_fields.update(base_query_fields)
 SERVICE_FALLBACK_PROJECTION = {
     "ip": 1,
     "port_info": 1,
+    "_port_info_storage": 1,
     "task_id": 1,
     "task_tag": 1,
     "classification": 1,
@@ -95,7 +97,8 @@ def _fallback_service_rows(args=None):
     rows = []
     seen = set()
 
-    for ip_item in conn_db("ip").find(ip_query, SERVICE_FALLBACK_PROJECTION).sort([("_id", -1)]):
+    cursor = conn_db("ip").find(ip_query, SERVICE_FALLBACK_PROJECTION).sort([("_id", -1)])
+    for ip_item in iter_hydrated_ip_documents("ip", cursor):
         if not isinstance(ip_item, dict):
             continue
         item_task_id = str(ip_item.get("task_id", "") or "").strip()

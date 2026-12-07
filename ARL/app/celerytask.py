@@ -115,6 +115,7 @@ _WAITING_ORPHAN_GRACE_SEC = 90
 _WORKER_EXECUTION_HEARTBEAT_SEC = 30
 _ICP_RECOVERY_CLAIM_SEC = 300
 _DOMAIN_DEEP_MAX_RECOVERIES = 3
+_DOMAIN_DEEP_HEARTBEAT_SEC = 30
 
 _DOMAIN_DEEP_STAGE_ORDER_VERSION = 2
 _LEGACY_DOMAIN_DEEP_STAGE_ORDER = (
@@ -762,7 +763,8 @@ def _mark_domain_deep_dispatch_ready(
             "dispatch_queue": safe_queue_name,
             "dispatch_queue_reason": safe_queue_reason,
             "dispatch_ts": now_ts,
-        }
+        },
+        "$unset": {"deep_scan.heartbeat_ts": ""},
     }
     result = utils.conn_db("task").update_one(
         {
@@ -786,17 +788,29 @@ def _mark_domain_deep_dispatch_ready(
     return False, False
 
 
-def _mark_domain_deep_dispatch_failed(task_id, reason, end_reason="dispatch_failed"):
+def _mark_domain_deep_dispatch_failed(
+    task_id,
+    reason,
+    end_reason="dispatch_failed",
+    expected_stage=None,
+    celery_id="",
+):
     query_id = _task_query_id(task_id)
     safe_reason = str(reason or "dispatch_failed").strip()[:240] or "dispatch_failed"
     finished_at = utils.curr_date()
     try:
+        query = {
+            "_id": query_id,
+            "status": {"$nin": list(TaskStatus.TERMINAL)},
+            "deep_scan.status": {"$in": ["pending", "queued", "running"]},
+        }
+        if expected_stage in _DOMAIN_DEEP_STAGE_ORDER:
+            query["deep_scan.status"] = "running"
+            query["deep_scan.stage"] = expected_stage
+            if celery_id:
+                query["deep_scan.celery_id"] = str(celery_id)
         utils.conn_db("task").update_one(
-            {
-                "_id": query_id,
-                "status": {"$nin": list(TaskStatus.TERMINAL)},
-                "deep_scan.status": {"$in": ["pending", "queued", "running"]},
-            },
+            query,
             {
                 "$set": {
                     "status": TaskStatus.ERROR,
@@ -805,7 +819,8 @@ def _mark_domain_deep_dispatch_failed(task_id, reason, end_reason="dispatch_fail
                     "deep_scan.end_reason": str(end_reason or "dispatch_failed")[:120],
                     "deep_scan.finished_at": finished_at,
                     "deep_scan.error": safe_reason,
-                }
+                },
+                "$unset": {"deep_scan.heartbeat_ts": ""},
             },
         )
     except Exception as exc:
@@ -883,7 +898,7 @@ def enqueue_domain_deep_task(task_id, target, task_options, stage=None):
         return False
 
 
-def _claim_domain_deep_task(task_id, celery_id=""):
+def _claim_domain_deep_task(task_id, celery_id="", stage=None):
     """用 Mongo 条件更新保证重复深度消息只有一个执行者。"""
     query_id = _task_query_id(task_id)
     update = {
@@ -891,13 +906,21 @@ def _claim_domain_deep_task(task_id, celery_id=""):
             "status": "deep_scan_running",
             "deep_scan.status": "running",
             "deep_scan.started_at": utils.curr_date(),
+            "deep_scan.heartbeat_ts": int(time.time()),
         }
     }
     if celery_id:
         update["$set"]["deep_scan.celery_id"] = str(celery_id)
+    query = {
+        "_id": query_id,
+        "status": "deep_scan_pending",
+        "deep_scan.status": "queued",
+    }
+    if stage in _DOMAIN_DEEP_STAGE_ORDER:
+        query["deep_scan.stage"] = stage
     try:
         result = utils.conn_db("task").update_one(
-            {"_id": query_id, "status": "deep_scan_pending", "deep_scan.status": "queued"},
+            query,
             update,
         )
         return int(getattr(result, "modified_count", 0) or 0) > 0
@@ -910,7 +933,53 @@ def _claim_domain_deep_task(task_id, celery_id=""):
         return False
 
 
-def _complete_domain_deep_stage(task_id, current_stage, next_stage=None):
+def _heartbeat_domain_deep_stage(task_id, current_stage, celery_id=""):
+    query = {
+        "_id": _task_query_id(task_id),
+        "deep_scan.status": "running",
+        "deep_scan.stage": current_stage,
+    }
+    if celery_id:
+        query["deep_scan.celery_id"] = str(celery_id)
+    try:
+        result = utils.conn_db("task").update_one(
+            query,
+            {"$set": {"deep_scan.heartbeat_ts": int(time.time())}},
+        )
+        return int(getattr(result, "matched_count", 0) or 0) > 0
+    except Exception as exc:
+        logger.warning(
+            "heartbeat domain deep stage failed task_id:%s stage:%s error:%s",
+            task_id,
+            current_stage,
+            safe_error_text(exc),
+        )
+        return None
+
+
+def _start_domain_deep_heartbeat(task_id, current_stage, celery_id=""):
+    stop_event = Event()
+
+    def _heartbeat_loop():
+        while not stop_event.wait(_DOMAIN_DEEP_HEARTBEAT_SEC):
+            refreshed = _heartbeat_domain_deep_stage(
+                task_id,
+                current_stage,
+                celery_id=celery_id,
+            )
+            if refreshed is False:
+                return
+
+    thread = Thread(
+        target=_heartbeat_loop,
+        name="domain-deep-heartbeat-{}".format(str(task_id)[-8:]),
+        daemon=True,
+    )
+    thread.start()
+    return stop_event, thread
+
+
+def _complete_domain_deep_stage(task_id, current_stage, next_stage=None, celery_id=""):
     """以当前 stage 为条件推进持久状态，防止旧 worker 覆盖新 stage。"""
     query_id = _task_query_id(task_id)
     current = _normalize_domain_deep_stage(current_stage)
@@ -933,17 +1002,37 @@ def _complete_domain_deep_stage(task_id, current_stage, next_stage=None):
             "deep_scan.end_reason": "completed",
             "deep_scan.finished_at": utils.curr_date(),
         })
+    query = {
+        "_id": query_id,
+        "status": {"$nin": list(TaskStatus.TERMINAL)},
+        "deep_scan.status": "running",
+        "deep_scan.stage": current,
+    }
+    if celery_id:
+        query["deep_scan.celery_id"] = str(celery_id)
+    update = {
+        "$set": update_fields,
+        "$unset": {"deep_scan.heartbeat_ts": ""},
+    }
     try:
-        result = utils.conn_db("task").update_one(
-            {
-                "_id": query_id,
-                "status": {"$nin": list(TaskStatus.TERMINAL)},
-                "deep_scan.status": "running",
-                "deep_scan.stage": current,
-            },
-            {"$set": update_fields},
+        collection = utils.conn_db("task")
+        result = collection.update_one(query, update)
+        if int(getattr(result, "matched_count", 0) or 0) > 0:
+            return True
+        latest = collection.find_one(
+            {"_id": query_id},
+            {"deep_scan.status": 1, "deep_scan.stage": 1, "deep_scan.celery_id": 1},
         )
-        return int(getattr(result, "modified_count", 0) or 0) > 0
+        latest_deep = latest.get("deep_scan") if isinstance(latest, dict) else {}
+        still_owned = (
+            str(latest_deep.get("status") or "").strip().lower() == "running"
+            and str(latest_deep.get("stage") or "").strip().lower() == current
+            and (
+                not celery_id
+                or str(latest_deep.get("celery_id") or "").strip() == str(celery_id)
+            )
+        )
+        return False if still_owned else None
     except Exception as exc:
         logger.warning(
             "complete domain deep stage failed task_id:%s stage:%s error:%s",
@@ -1016,7 +1105,12 @@ def recover_orphan_domain_deep_tasks_on_worker_start(
             dispatch_ts = int(deep_scan.get("dispatch_ts") or 0)
         except (TypeError, ValueError):
             dispatch_ts = 0
-        if dispatch_ts <= 0 or dispatch_ts > cutoff_ts:
+        try:
+            heartbeat_ts = int(deep_scan.get("heartbeat_ts") or 0)
+        except (TypeError, ValueError):
+            heartbeat_ts = 0
+        activity_ts = heartbeat_ts or dispatch_ts
+        if activity_ts <= 0 or activity_ts > cutoff_ts:
             result["skipped"] += 1
             continue
 
@@ -1049,6 +1143,10 @@ def recover_orphan_domain_deep_tasks_on_worker_start(
             state_query["deep_scan.stage"] = stage
         if "celery_id" in deep_scan:
             state_query["deep_scan.celery_id"] = deep_scan.get("celery_id")
+        if "heartbeat_ts" in deep_scan:
+            state_query["deep_scan.heartbeat_ts"] = deep_scan.get("heartbeat_ts")
+        else:
+            state_query["deep_scan.heartbeat_ts"] = {"$exists": False}
 
         try:
             recovery_attempts = max(int(deep_scan.get("recovery_attempts", 0) or 0), 0)
@@ -1069,7 +1167,8 @@ def recover_orphan_domain_deep_tasks_on_worker_start(
                         "deep_scan.end_reason": "recovery_attempts_exhausted",
                         "deep_scan.finished_at": failed_at,
                         "deep_scan.error": "recovery_attempts_exhausted",
-                    }
+                    },
+                    "$unset": {"deep_scan.heartbeat_ts": ""},
                 },
             )
             if int(getattr(failed, "modified_count", 0) or 0) > 0:
@@ -1088,6 +1187,7 @@ def recover_orphan_domain_deep_tasks_on_worker_start(
                     "deep_scan.recovery_at": utils.curr_date(),
                 },
                 "$inc": {"deep_scan.recovery_attempts": 1},
+                "$unset": {"deep_scan.heartbeat_ts": ""},
             },
         )
         if int(getattr(reset, "modified_count", 0) or 0) <= 0:
@@ -2251,10 +2351,6 @@ def domain_deep_task(options):
     celery_id = str(getattr(current_request, "id", "") or "")
     if not celery_id:
         celery_id = str(getattr(getattr(arl_task_heavy, "request", None), "id", "") or "")
-    if not _claim_domain_deep_task(task_id, celery_id=celery_id):
-        logger.info("skip duplicate domain deep task task_id:%s", task_id)
-        return
-
     deep_scan = item.get("deep_scan") if isinstance(item, dict) else {}
     stage = _normalize_domain_deep_stage(
         options.get("stage") or (deep_scan or {}).get("stage"),
@@ -2263,13 +2359,30 @@ def domain_deep_task(options):
         (deep_scan or {}).get("stage_order_version"),
         default=1,
     )
+    if not _claim_domain_deep_task(
+        task_id,
+        celery_id=celery_id,
+        stage=stage,
+    ):
+        logger.info("skip duplicate domain deep task task_id:%s", task_id)
+        return
+
     if stage in _DOMAIN_DEEP_STAGE_ORDER:
-        deep_ok = wrap_tasks.domain_deep_stage_task(
-            target,
+        heartbeat_stop, heartbeat_thread = _start_domain_deep_heartbeat(
             task_id,
-            task_options,
             stage,
+            celery_id=celery_id,
         )
+        try:
+            deep_ok = wrap_tasks.domain_deep_stage_task(
+                target,
+                task_id,
+                task_options,
+                stage,
+            )
+        finally:
+            heartbeat_stop.set()
+            heartbeat_thread.join(timeout=1)
     else:
         # 未开启分阶段的历史消息仍走原入口，避免旧 broker 消息失效。
         deep_ok = wrap_tasks.domain_deep_task(target, task_id, task_options)
@@ -2279,8 +2392,26 @@ def domain_deep_task(options):
             stage_order_version=stage_order_version,
         )
         if stage in _DOMAIN_DEEP_STAGE_ORDER:
-            if not _complete_domain_deep_stage(task_id, stage, next_stage=next_stage):
-                _mark_domain_deep_dispatch_failed(task_id, "stage_transition_failed")
+            completed = _complete_domain_deep_stage(
+                task_id,
+                stage,
+                next_stage=next_stage,
+                celery_id=celery_id,
+            )
+            if completed is None:
+                logger.info(
+                    "skip stale domain deep stage completion task_id:%s stage:%s",
+                    task_id,
+                    stage,
+                )
+                return
+            if not completed:
+                _mark_domain_deep_dispatch_failed(
+                    task_id,
+                    "stage_transition_failed",
+                    expected_stage=stage,
+                    celery_id=celery_id,
+                )
                 return
             if next_stage:
                 if not enqueue_domain_deep_task(
@@ -2313,7 +2444,12 @@ def domain_deep_task(options):
                 trigger="domain_deep_task_done",
             )
     else:
-        _mark_domain_deep_dispatch_failed(task_id, "{}_stage_failed".format(stage))
+        _mark_domain_deep_dispatch_failed(
+            task_id,
+            "{}_stage_failed".format(stage),
+            expected_stage=stage,
+            celery_id=celery_id,
+        )
 
 
 def ip_task(options):

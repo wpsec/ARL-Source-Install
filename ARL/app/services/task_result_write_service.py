@@ -53,6 +53,21 @@ class TaskResultWriteService(object):
             upsert=upsert,
         )
 
+    def save_ip_info(self, document):
+        from app.services.ip_port_info_store import write_ip_document
+
+        query = {
+            "task_id": str(document.get("task_id") or self.task_id),
+            "ip": document.get("ip"),
+        }
+        return write_ip_document(
+            "ip",
+            query,
+            document,
+            upsert=True,
+            utils_module=self.utils,
+        )
+
     def replace_one(self, collection_name, query, document, upsert=False):
         return self._collection(collection_name).replace_one(
             query,

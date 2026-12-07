@@ -21,6 +21,7 @@ from app.utils import get_logger, auth
 from . import base_query_fields, ARLResource, get_arl_parser
 from app.modules import ErrorMsg
 from app import utils
+from app.services.ip_port_info_store import delete_ip_port_data
 
 ns = Namespace('asset_ip', description="资产组IP信息")
 
@@ -238,6 +239,7 @@ class DeleteARLAssetIP(ARLResource):
         # 遍历删除每个IP记录
         for _id in id_list:
             query = {'_id': ObjectId(_id)}
+            delete_ip_port_data("asset_ip", query)
             utils.conn_db('asset_ip').delete_one(query)
 
         return utils.build_ret(ErrorMsg.Success, {'_id': id_list})

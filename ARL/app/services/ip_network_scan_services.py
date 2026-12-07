@@ -265,7 +265,11 @@ class IPPortScanStageService(object):
                 persisted_ip_info.pop("_suspected_all_open", None)
                 persisted_ip_info.pop("_connect_validation", None)
                 persisted_ip_info.pop("_scan_coverage", None)
-                writer.insert_one("ip", persisted_ip_info)
+                save_ip_info = getattr(writer, "save_ip_info", None)
+                if callable(save_ip_info):
+                    save_ip_info(persisted_ip_info)
+                else:
+                    writer.insert_one("ip", persisted_ip_info)
 
         if task.task_tag == "monitor":
             task.async_ip_info()

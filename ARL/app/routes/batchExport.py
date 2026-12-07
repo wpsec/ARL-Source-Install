@@ -20,6 +20,7 @@ import time
 from flask_restx import Resource, Api, reqparse, fields, Namespace
 from app.utils import auth
 from app import utils
+from app.services.ip_port_info_store import iter_hydrated_ip_documents
 from . import ARLResource
 
 ns = Namespace('batch_export', description="批量导出")
@@ -214,7 +215,11 @@ class BatchExportIpPort(ARLResource):
                 continue
 
             query = {"task_id": task_id}
-            items = list(utils.conn_db('ip').find(query, {"ip": 1, "port_info": 1}))
+            cursor = utils.conn_db('ip').find(
+                query,
+                {"ip": 1, "port_info": 1, "_port_info_storage": 1},
+            )
+            items = iter_hydrated_ip_documents("ip", cursor)
 
             # 遍历每个IP的端口信息
             for item in items:

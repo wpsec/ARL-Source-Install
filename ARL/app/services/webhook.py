@@ -5,6 +5,7 @@ from bson import ObjectId, json_util
 from app import utils
 from app.config import Config
 from app.helpers.asset_site import build_show_filed_map
+from app.services.ip_port_info_store import hydrate_ip_documents
 import json
 
 logger = utils.get_logger()
@@ -38,10 +39,18 @@ class BaseAssetWebHook(object):
         query = {
             "task_id": self.task_id
         }
-        fields = ["ip", "port_info", "ip_type", "geo_asn", "geo_city", "cdn_name"]
+        fields = [
+            "ip",
+            "port_info",
+            "_port_info_storage",
+            "ip_type",
+            "geo_asn",
+            "geo_city",
+            "cdn_name",
+        ]
         show_map = build_show_filed_map(fields)
         items = utils.conn_db('ip').find(query, show_map).limit(self.limit_num)
-        return list(items)
+        return hydrate_ip_documents("ip", list(items))
 
     def get_asset_scope_data(self):
         query = {
