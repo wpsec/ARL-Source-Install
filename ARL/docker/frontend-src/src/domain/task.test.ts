@@ -5,6 +5,7 @@ import {
   buildTaskStatisticSummary,
   getTaskProgressPercent,
   getTaskQueueStatusInfo,
+  getTaskStatusLabel,
   getTaskStatusSortWeight,
   normalizeTaskStatus,
 } from './task';
@@ -38,10 +39,18 @@ describe('normalizeTaskStatus done family', () => {
 });
 
 describe('getTaskProgressPercent done family', () => {
-  it.each(['done', 'done_pending', 'done_degraded'])(
-    '%s 进度按 100 展示（积压/降级证据留在阶段指标）',
-    (status) => {
-      expect(getTaskProgressPercent({ status })).toBe(100);
+  it('干净完成显示 100%', () => {
+    expect(getTaskProgressPercent({ status: 'done' })).toBe(100);
+  });
+
+  it.each([
+    ['done_pending', '已结束（仍有积压）'],
+    ['done_degraded', '已结束（收尾降级）'],
+  ])(
+    '%s 保留结束原因，覆盖率未确认',
+    (status, label) => {
+      expect(getTaskStatusLabel(status)).toBe(label);
+      expect(getTaskProgressPercent({ status })).toBeNull();
     },
   );
 

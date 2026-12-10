@@ -146,6 +146,7 @@ class ARLWebInfoHunterStat(ARLResource):
         if content:
             match_stage["content"] = {"$regex": content, "$options": "i"}
 
+        match_stage = self.restrict_query("wih", match_stage)
         pipeline = []
         if match_stage:
             pipeline.append({"$match": match_stage})

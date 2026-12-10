@@ -41,6 +41,7 @@ import {
   buildTaskExecutionAccountingSummary,
   getTaskProgressPercent,
   getTaskQueueStatusInfo,
+  getTaskStatusLabel,
   normalizeTaskStatus,
 } from '../domain/task';
 import type {OpenModuleHandler} from '../domain/types';
@@ -91,7 +92,10 @@ export function DashboardView({
   const [isLogPaused, setIsLogPaused] = useState(false);
 
   const resolveTaskStatus = (rawStatus: any): { text: string; type: 'success' | 'error' | 'info' } => {
-    const normalized = String(rawStatus ?? '').toLowerCase();
+    const normalized = String(rawStatus ?? '').trim().toLowerCase();
+    if (normalized === 'done_pending' || normalized === 'done_degraded') {
+      return { text: getTaskStatusLabel(normalized), type: 'info' };
+    }
     if (normalized.includes('done') || normalized.includes('finish') || normalized.includes('success')) return { text: '已完成', type: 'success' };
     if (normalized.includes('fail') || normalized.includes('error') || normalized.includes('stop') || normalized.includes('cancel')) {
       return { text: '异常/停止', type: 'error' };
@@ -496,14 +500,16 @@ export function DashboardView({
                     </div>
                     <div className="mt-4 flex min-w-0 items-center justify-between gap-3 text-xs">
                       <span className="truncate font-medium text-base-content">{stageName}</span>
-                      <span className="shrink-0 tabular-nums text-content-muted">{progress}%</span>
+                      <span className="shrink-0 tabular-nums text-content-muted">{progress === null ? '覆盖率未确认' : `${progress}%`}</span>
                     </div>
-                    <progress
-                      className="progress progress-primary mt-2 h-1.5 w-full"
-                      value={progress}
-                      max="100"
-                      aria-label={`${taskName}扫描进度 ${progress}%`}
-                    />
+                    {progress !== null && (
+                      <progress
+                        className="progress progress-primary mt-2 h-1.5 w-full"
+                        value={progress}
+                        max="100"
+                        aria-label={`${taskName}扫描进度 ${progress}%`}
+                      />
+                    )}
                     <p className="mt-2 truncate text-xs text-content-muted" title={stageDuration}>{stageDuration}</p>
                   </article>
                 );

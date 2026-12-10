@@ -144,7 +144,8 @@ class ARLAssetDomain(ARLResource):
             return utils.build_ret(ErrorMsg.Error, {"error": utils.safe_error_text(e)})
 
         # 查询资产组信息
-        scope_data = utils.conn_db('asset_scope').find_one({"_id": ObjectId(scope_id)})
+        scope_query = self.restrict_query("asset_scope", {"_id": ObjectId(scope_id)})
+        scope_data = utils.conn_db('asset_scope').find_one(scope_query)
         if not scope_data:
             return utils.build_ret(ErrorMsg.NotFoundScopeID, {"scope_id": scope_id})
 
@@ -260,7 +261,7 @@ class DeleteARLAssetDomain(ARLResource):
         # 遍历删除每个域名
         for _id in id_list:
             query = {'_id': ObjectId(_id)}
-            utils.conn_db('asset_domain').delete_one(query)
+            utils.conn_db('asset_domain').delete_one(self.restrict_query("asset_domain", query))
 
         return utils.build_ret(ErrorMsg.Success, {'_id': id_list})
 

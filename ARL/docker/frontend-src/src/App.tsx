@@ -16,6 +16,7 @@ import {
   TOKEN_KEY,
   USERNAME_KEY,
   buildFilterSignature,
+  formatPartialTaskSubmission,
   requestApi,
 } from './api/client';
 import Sidebar from './components/Sidebar';
@@ -93,7 +94,7 @@ export function MainShell() {
   const [moduleScrollResetTokens, setModuleScrollResetTokens] = useState<Record<string, number>>({});
   const [globalAction, setGlobalAction] = useState<ModuleAction | null>(null);
   const [globalActionPayload, setGlobalActionPayload] = useState<JsonValue>({});
-  const [globalNotice, setGlobalNotice] = useState('');
+  const [globalNotice, setGlobalNotice] = useState<{ text: string; partial?: boolean } | null>(null);
   const [loginError, setLoginError] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
   const [passwdDialogOpen, setPasswdDialogOpen] = useState(false);
@@ -280,6 +281,7 @@ export function MainShell() {
     localStorage.removeItem(USERNAME_KEY);
     localStorage.removeItem(ACTIVE_MODULE_KEY);
     localStorage.removeItem(ACTIVE_MODULE_FILTERS_KEY);
+    setGlobalNotice(null);
     setToken('');
     setModuleExternalFilters({});
     setActiveModuleId('dashboard');
@@ -319,7 +321,7 @@ export function MainShell() {
     const taskModule = getModuleById('task');
     const createTaskAction = taskModule.actions?.find((action) => action.id === 'create_task');
     if (!createTaskAction) {
-      setGlobalNotice('任务模块未配置创建动作，已跳转任务管理');
+      setGlobalNotice({ text: '任务模块未配置创建动作，已跳转任务管理' });
       openModule('task');
       return;
     }
@@ -359,7 +361,10 @@ export function MainShell() {
       download: !!action.download,
     });
 
-    setGlobalNotice(result?.message ? `执行成功: ${result.message}` : '操作执行成功');
+    const partialSubmission = formatPartialTaskSubmission(result);
+    setGlobalNotice(partialSubmission
+      ? { text: partialSubmission, partial: true }
+      : { text: result?.message ? `执行成功: ${result.message}` : '操作执行成功' });
     if (!action.download) {
       // 与模块内 runAction 同一套失效语义：标 stale 不后台重拉，激活视图由 signal 触发显式刷新
       queryClient.invalidateQueries({ queryKey: ['module-list', token], refetchType: 'none' });
@@ -371,8 +376,8 @@ export function MainShell() {
   };
 
   useEffect(() => {
-    if (!globalNotice) return;
-    const timer = window.setTimeout(() => setGlobalNotice(''), 3200);
+    if (!globalNotice || globalNotice.partial) return;
+    const timer = window.setTimeout(() => setGlobalNotice(null), 3200);
     return () => window.clearTimeout(timer);
   }, [globalNotice]);
 
@@ -439,7 +444,9 @@ export function MainShell() {
                 <li className="min-w-0 truncate font-medium text-base-content">{activeModule.label}</li>
               </ul>
             </nav>
-            {globalNotice ? <div className="truncate text-[11px] text-success sm:text-xs" role="status">{globalNotice}</div> : null}
+            {globalNotice && !globalNotice.partial ? (
+              <div className="truncate text-[11px] text-success sm:text-xs" role="status">{globalNotice.text}</div>
+            ) : null}
           </div>
           <div className="navbar-end w-auto min-w-0 shrink-0 gap-1 sm:gap-1.5 xl:gap-2">
             <SystemMonitorMiniWidget token={token} onOpen={() => openModule('system_monitor')} />
@@ -460,6 +467,14 @@ export function MainShell() {
             </button>
           </div>
         </header>
+        {globalNotice?.partial ? (
+          <div className="flex items-start gap-2 border-b border-warning/30 bg-warning/10 px-4 py-3 text-sm" role="alert">
+            <p className="min-w-0 flex-1 break-words">{globalNotice.text}</p>
+            <button type="button" className={CONSOLE_ICON_BUTTON_CLASS} aria-label="关闭提交提示" onClick={() => setGlobalNotice(null)}>
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        ) : null}
         <ViewErrorBoundary key={activeModuleId}>
         <Suspense fallback={<ViewFallback />}>
         {activeModule.id === 'dashboard' ? (

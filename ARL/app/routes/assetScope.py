@@ -19,6 +19,7 @@ from app.utils import get_logger, auth
 from app import utils
 from . import base_query_fields, ARLResource, get_arl_parser
 from app.utils import conn_db as conn
+from app.utils.resource_access import compatible_resource_ids
 from app.modules import ErrorMsg, AssetScopeType
 
 ns = Namespace('asset_scope', description="资产组范围")
@@ -178,6 +179,7 @@ class ARLAssetScope(ARLResource):
         # 构建资产范围数据
         scope_data = {
             "name": name,
+            "owner_username": utils.request_owner_username(),
             "scope_type": scope_type,
             "scope": ",".join(new_scope_array),
             "scope_array": new_scope_array,
@@ -266,8 +268,10 @@ class DeleteARLAssetScope(ARLResource):
         返回：
             资产组数据或None
         """
+        if not ObjectId.is_valid(scope_id):
+            return None
         query = {'_id': ObjectId(scope_id)}
-        scope_data = utils.conn_db(self._table).find_one(query)
+        scope_data = utils.conn_db(self._table).find_one(self.restrict_query(self._table, query))
         return scope_data
 
     @auth
@@ -318,8 +322,9 @@ class DeleteARLAssetScope(ARLResource):
             utils.conn_db(self._table).delete_many({'_id': ObjectId(scope_id)})
 
             # 删除关联的资产数据
+            related_query = {"scope_id": {"$in": compatible_resource_ids([scope_id])}}
             for name in table_list:
-                utils.conn_db(name).delete_many({'scope_id': scope_id})
+                utils.conn_db(name).delete_many(related_query)
 
         return utils.build_ret(ErrorMsg.Success, {"scope_id": scope_id_list})
 
@@ -370,6 +375,7 @@ class AddARLAssetScope(ARLResource):
 
         table = 'asset_scope'
         query = {'_id': ObjectId(scope_id)}
+        query = self.restrict_query(table, query)
         scope_data = utils.conn_db(table).find_one(query)
         if not scope_data:
             return utils.build_ret(ErrorMsg.NotFoundScopeID, {"scope_id": scope_id, "scope": scope})
@@ -449,6 +455,7 @@ class UpdateARLAssetScope(ARLResource):
         except Exception:
             return utils.build_ret(ErrorMsg.NotFoundScopeID, {"scope_id": scope_id})
 
+        query = self.restrict_query(table, query)
         scope_data = utils.conn_db(table).find_one(query)
         if not scope_data:
             return utils.build_ret(ErrorMsg.NotFoundScopeID, {"scope_id": scope_id})

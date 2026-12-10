@@ -11,6 +11,7 @@ from app import utils
 from app.utils.ip import ip_in_scope
 from app.utils.domain import is_in_scopes
 from app.utils.cache import build_cache_key, cached_call
+from app.utils.resource_access import restrict_resource_query
 
 
 def check_target_in_scope(target, scope_list):
@@ -61,14 +62,17 @@ def get_scope_by_scope_id(scope_id):
     - 从asset_scope表查询范围配置
     - 包含范围名称、范围列表等信息
     """
-    key = build_cache_key("helper:get_scope_by_scope_id", scope_id)
+    if not bson.ObjectId.is_valid(scope_id):
+        return None
+    query = {"_id": bson.ObjectId(scope_id)}
+    restricted_query = restrict_resource_query("asset_scope", query)
+    if restricted_query != query:
+        return utils.conn_db("asset_scope").find_one(restricted_query)
 
     def _loader():
-        query = {
-            "_id": bson.ObjectId(scope_id)
-        }
         return utils.conn_db("asset_scope").find_one(query)
 
+    key = build_cache_key("helper:get_scope_by_scope_id", scope_id)
     return cached_call(key, _loader, expire=120)
 
 

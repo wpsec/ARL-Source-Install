@@ -49,12 +49,34 @@ from app.modules import TaskStatus, ErrorMsg, TaskSyncStatus, CeleryAction, Task
 from app.repositories import ResultSetRepository, TaskRepository
 from app.helpers import get_options_by_policy_id, submit_task_task,\
     submit_risk_cruising, get_scope_by_scope_id, check_target_in_scope
-from app.helpers.task import restart_task
+from app.helpers.task import BatchTaskSubmissionError, TaskDispatchError, restart_task
+from app.utils.resource_access import resource_access_filter
 
 # 创建任务信息命名空间
 ns = Namespace('task', description="资产发现任务信息")
 
 logger = get_logger()
+
+
+def _batch_submission_response(exc):
+    submitted_count = len(exc.submitted)
+    failure_status = "投递结果未确认" if exc.failed.get("state") == "unconfirmed" else "提交失败"
+    message = "已确认 {} 项，{} {}，{} 项未提交".format(
+        submitted_count, exc.failed["target"], failure_status, len(exc.unsubmitted),
+    )
+    submission = {
+        "message": message,
+        "failed": exc.failed,
+        "unsubmitted": exc.unsubmitted,
+    }
+    if not submitted_count:
+        return utils.build_ret(ErrorMsg.Error, {"error": message, "submission": submission})
+    return {
+        "code": 200,
+        "message": message,
+        "items": exc.submitted,
+        "submission": submission,
+    }
 
 
 def collect_task_compat_warnings(task_data_list):
@@ -292,6 +314,8 @@ class ARLTask(ARLResource):
                 target=target, name=name, options=args,
                 owner_username=utils.request_owner_username(),
             )
+        except BatchTaskSubmissionError as exc:
+            return _batch_submission_response(exc)
         except Exception as e:
             logger.exception(e)
             return utils.build_ret(ErrorMsg.Error, {"error": utils.safe_error_text(e)})
@@ -314,27 +338,9 @@ class ARLTask(ARLResource):
 
 def _apply_task_owner_filter(args):
     """限制登录用户的任务列表，并兼容可安全归属的历史任务。"""
-    principal = utils.current_principal()
-    if not isinstance(principal, dict) or principal.get("type") == "api":
-        return
-
-    username = str(principal.get("username") or "").strip()
-    if username:
-        owner_filter = {"owner_username": username}
-    else:
-        owner_filter = {"owner_username": {"$in": []}}
-    if username and utils.can_access_owned_resource("", principal=principal):
-        owner_filter = {
-            "$or": [
-                {"owner_username": username},
-                {"owner_username": {"$exists": False}},
-                {"owner_username": None},
-                {"owner_username": ""},
-            ]
-        }
-
-    # 使用 $and 保留用户的关键词查询，同时确保归属条件不能被客户端参数覆盖。
-    args["$and"] = [owner_filter]
+    owner_filter = resource_access_filter("task")
+    if owner_filter:
+        args["$and"] = [owner_filter]
 
 
 def _find_accessible_task(task_id):
@@ -540,6 +546,7 @@ class DeleteTask(ARLResource):
         del_task_data_flag = args.pop('del_task_data')
 
         # 第一步：验证所有任务是否可以删除
+        owners_by_task = {}
         for task_id in task_id_list:
             task_data = _find_accessible_task(task_id)
             if not task_data:
@@ -548,9 +555,12 @@ class DeleteTask(ARLResource):
             # 检查任务状态，运行中的任务不能删除
             if task_data["status"] not in done_status:
                 return utils.build_ret(ErrorMsg.TaskIsRunning, {"task_id": task_id})
+            owners_by_task[task_id] = task_data.get("owner_username", "")
 
         # 第二步：执行删除操作
-        for task_id in task_id_list:
+        for task_id, owner_username in owners_by_task.items():
+            if not del_task_data_flag:
+                TaskRepository.preserve_result_owner(task_id, owner_username)
             # 删除任务记录
             TaskRepository.delete_by_id(task_id)
             TaskRepository.delete_related_data(task_id, del_task_data_flag)
@@ -806,7 +816,9 @@ class TaskByPolicy(ARLResource):
             if task_tag == TaskTag.RISK_CRUISING:
                 # 如果指定了结果集ID，从结果集中获取目标
                 if result_set_id:
-                    item = ResultSetRepository.find_total_by_id(result_set_id)
+                    item = ResultSetRepository.find_total_by_id(
+                        result_set_id, resource_access_filter("result_set"),
+                    )
                     if not item:
                         return utils.build_ret(ErrorMsg.ResultSetIDNotFound, {"result_set_id": result_set_id})
 
@@ -833,6 +845,10 @@ class TaskByPolicy(ARLResource):
                     )
                     if not task_data_list:
                         return utils.build_ret(ErrorMsg.TaskTargetIsEmpty, {"target": target})
+        except BatchTaskSubmissionError as exc:
+            return _batch_submission_response(exc)
+        except TaskDispatchError as exc:
+            return utils.build_ret(ErrorMsg.Error, {"task_id": exc.task_id, "error": str(exc)})
         except Exception as e:
             logger.exception(e)
             return utils.build_ret(ErrorMsg.Error, {"error": utils.safe_error_text(e)})

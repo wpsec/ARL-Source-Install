@@ -38,6 +38,21 @@ _WEB_HEAVY_OPTION_KEYS = (
 )
 
 
+class TaskDispatchError(RuntimeError):
+    def __init__(self, task_id, message, state):
+        super().__init__(message)
+        self.task_id = task_id
+        self.state = state
+
+
+class BatchTaskSubmissionError(RuntimeError):
+    def __init__(self, submitted, failed, unsubmitted):
+        super().__init__(failed["message"])
+        self.submitted = submitted
+        self.failed = failed
+        self.unsubmitted = unsubmitted
+
+
 def npoc_poc_scan_enabled(options):
     """兼容旧任务：缺少总开关时由已启用的漏洞 POC 配置推导。"""
     if not isinstance(options, dict):
@@ -559,7 +574,7 @@ def submit_task(task_data):
     - 根据任务类型映射到对应的Celery action
     - 调用Celery异步执行任务
     - 更新celery_id到数据库
-    - 失败则删除任务记录
+    - 保留失败记录，供调用方核对派发情况
     
     异常：
         Exception: 任务提交失败
@@ -567,12 +582,8 @@ def submit_task(task_data):
     force_queue_name = str(task_data.pop("_dispatch_queue", "") or "").strip().lower()
     force_queue_reason = str(task_data.pop("_dispatch_queue_reason", "") or "").strip()
     target = task_data["target"]
-    utils.conn_db('task').insert_one(task_data)
-    task_id = str(task_data.pop("_id"))
-    task_data["task_id"] = task_id
 
     # 任务类型映射到Celery action
-    celery_action = ""
     type_map_action = {
         TaskType.DOMAIN: CeleryAction.DOMAIN_TASK,
         TaskType.IP: CeleryAction.IP_TASK,
@@ -584,16 +595,21 @@ def submit_task(task_data):
     }
 
     task_type = task_data["type"]
-    if task_type in type_map_action:
-        celery_action = type_map_action[task_type]
+    celery_action = type_map_action.get(task_type)
+    if not celery_action:
+        raise ValueError("不支持的任务类型")
 
-    assert celery_action
-
+    task_data["dispatch_state"] = "pending"
+    task_data["dispatch_started_ts"] = int(time.time())
+    utils.conn_db("task").insert_one(task_data)
+    task_id = str(task_data.pop("_id"))
+    task_data["task_id"] = task_id
     task_options = {
         "celery_action": celery_action,
         "data": task_data
     }
 
+    dispatch_attempted = False
     try:
         from app import celerytask
 
@@ -644,6 +660,7 @@ def submit_task(task_data):
             )
 
         # 提交到 Celery
+        dispatch_attempted = True
         celery_id = queue_task.delay(options=task_options)
         logger.info(
             "target:{} task_id:{} queue:{} queue_reason:{} celery_id:{}".format(
@@ -664,6 +681,7 @@ def submit_task(task_data):
                 "dispatch_queue": queue_name,
                 "dispatch_time": dispatch_now,
                 "dispatch_ts": dispatch_ts,
+                "dispatch_state": "confirmed",
             }
         }
         if queue_reason:
@@ -675,17 +693,36 @@ def submit_task(task_data):
         task_data["dispatch_queue"] = queue_name
         task_data["dispatch_time"] = dispatch_now
         task_data["dispatch_ts"] = dispatch_ts
+        task_data["dispatch_state"] = "confirmed"
         if queue_reason:
             task_data["dispatch_queue_reason"] = queue_reason
         else:
             task_data.pop("dispatch_queue_reason", None)
-        utils.conn_db('task').update_one({"_id": bson.ObjectId(task_id)}, values)
+        confirmed = utils.conn_db("task").update_one(
+            {"_id": bson.ObjectId(task_id), "dispatch_state": {"$in": ["pending", "received"]}}, values,
+        )
+        if confirmed.matched_count == 0:
+            raise RuntimeError("投递确认状态已变化")
 
-    except Exception as e:
-        # 失败删除任务记录
-        utils.conn_db('task').delete_one({"_id": bson.ObjectId(task_id), "status": TaskStatus.WAITING})
-        logger.info("下发失败 {}".format(target))
-        raise e
+    except Exception as exc:
+        state = "unconfirmed" if dispatch_attempted else "failed"
+        message = "投递结果未确认，请核对任务记录" if dispatch_attempted else "任务下发前失败"
+        now = utils.curr_date()
+        try:
+            utils.conn_db("task").update_one(
+                {"_id": bson.ObjectId(task_id), "status": TaskStatus.WAITING, "dispatch_state": "pending"},
+                {"$set": {
+                    "status": TaskStatus.ERROR,
+                    "dispatch_state": state,
+                    "end_time": now,
+                    "stop_reason": message,
+                    "last_error": {"stage": "dispatch", "time": now, "message": message},
+                }},
+            )
+        except Exception as persist_error:
+            logger.error("派发异常记录回写失败 task_id:%s error_type:%s", task_id, type(persist_error).__name__)
+        logger.warning("任务下发异常 task_id:%s error_type:%s", task_id, type(exc).__name__)
+        raise TaskDispatchError(task_id, message, state) from exc
 
     return task_data
 
@@ -708,31 +745,28 @@ def submit_task_task(target, name, options, owner_username=None):
     - 每个域名创建单独的域名任务
     - 返回所有创建的任务信息
     """
-    task_data_list = []
-
-    # 分离IP和域名
     ip_list, domain_list = get_ip_domain_list(target)
-
-    # 创建IP任务
+    task_targets = []
     if ip_list:
-        ip_target = " ".join(ip_list)
-        task_data = build_task_data(task_name=name, task_target=ip_target,
-                                    task_type=TaskType.IP, task_tag=TaskTag.TASK,
-                                    options=options, owner_username=owner_username)
+        task_targets.append((TaskType.IP, " ".join(ip_list)))
+    task_targets.extend((TaskType.DOMAIN, domain) for domain in domain_list)
 
-        task_data = submit_task(task_data)
-        task_data_list.append(task_data)
-
-    # 创建域名任务（每个域名一个任务）
-    if domain_list:
-        for domain_target in domain_list:
-            task_data = build_task_data(task_name=name, task_target=domain_target,
-                                        task_type=TaskType.DOMAIN, task_tag=TaskTag.TASK,
-                                        options=options, owner_username=owner_username)
-            task_data = submit_task(task_data)
-            task_data_list.append(task_data)
-
-    return task_data_list
+    submitted = []
+    for index, (task_type, task_target) in enumerate(task_targets):
+        try:
+            task_data = build_task_data(
+                task_name=name, task_target=task_target, task_type=task_type,
+                task_tag=TaskTag.TASK, options=options, owner_username=owner_username,
+            )
+            submitted.append(submit_task(task_data))
+        except Exception as exc:
+            failed = {"target": task_target, "message": utils.safe_error_text(exc)}
+            if isinstance(exc, TaskDispatchError):
+                failed["task_id"] = exc.task_id
+                failed["state"] = exc.state
+            unsubmitted = [value for _, value in task_targets[index + 1:]]
+            raise BatchTaskSubmissionError(submitted, failed, unsubmitted) from exc
+    return submitted
 
 
 
@@ -805,6 +839,9 @@ def restart_task(task_id):
         "dispatch_queue_reason",
         "dispatch_time",
         "dispatch_ts",
+        "dispatch_state",
+        "dispatch_started_ts",
+        "dispatch_received_at",
     ]
     for field in reset_fields:
         task_data.pop(field, None)

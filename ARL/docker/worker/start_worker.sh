@@ -5,6 +5,31 @@
 # - 可将普通队列共享到 heavy pool，并单独启动可选 IP worker
 set -e
 
+WORKER_READY_FILE="${ARL_WORKER_READY_FILE:-/tmp/arl-worker-ready}"
+if [ "${1:-}" = "--readiness" ]; then
+  [ -r "${WORKER_READY_FILE}" ] || exit 1
+  IFS= read -r LAST_HEALTHY < "${WORKER_READY_FILE}" || exit 1
+  case "${LAST_HEALTHY}" in
+    ''|*[!0-9]*) exit 1 ;;
+  esac
+  NOW="$(date +%s)"
+  [ "${LAST_HEALTHY}" -le "${NOW}" ] && [ "$((NOW - LAST_HEALTHY))" -le 45 ]
+  exit $?
+fi
+
+write_worker_readiness() {
+  local next_file="${WORKER_READY_FILE}.tmp"
+  if ! (umask 077; printf '%s\n' "${1:-}" > "${next_file}" && mv -f -- "${next_file}" "${WORKER_READY_FILE}"); then
+    echo "[WARN] could not update worker readiness"
+    if ! (umask 077; : > "${WORKER_READY_FILE}"); then
+      echo "[WARN] could not invalidate worker readiness"
+    fi
+  fi
+}
+
+write_worker_readiness
+trap 'write_worker_readiness' EXIT
+
 get_cfg_int() {
   local key="$1"
   local default_value="$2"
@@ -412,7 +437,8 @@ if ! wait_for_worker_consumers; then
   exit 1
 fi
 
-trap 'terminate_children "$PROCESS_MONITOR_PID" "$GITHUB_PID" "$HEAVY_PID" "$IP_PID" "$WEB_PID" "$TASK_PID"; exit 143' TERM INT
+write_worker_readiness "$(date +%s)"
+trap 'write_worker_readiness; terminate_children "$PROCESS_MONITOR_PID" "$GITHUB_PID" "$HEAVY_PID" "$IP_PID" "$WEB_PID" "$TASK_PID"; exit 143' TERM INT
 
 HEALTH_CHECK_TICKS=0
 HEALTH_FAILURES=0
@@ -432,6 +458,7 @@ while true; do
     if kill -0 "${WORKER_PID}" >/dev/null 2>&1; then
       continue
     fi
+    write_worker_readiness
 
     if wait "${WORKER_PID}"; then
       EXIT_CODE=0
@@ -473,8 +500,10 @@ while true; do
   if [ "${HEALTH_CHECK_TICKS}" -ge 15 ]; then
     HEALTH_CHECK_TICKS=0
     if check_worker_consumer_health; then
+      write_worker_readiness "$(date +%s)"
       HEALTH_FAILURES=0
     else
+      write_worker_readiness
       HEALTH_FAILURES=$((HEALTH_FAILURES + 1))
       echo "[WARN] celery consumer health check failed consecutive=${HEALTH_FAILURES}/3"
       if [ "${HEALTH_FAILURES}" -ge 3 ]; then

@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 from bson import ObjectId
 
 from app.config import Config
+from app.helpers.task import BatchTaskSubmissionError
 from app.main import arl_app
 from app.modules import ErrorMsg
 from app.routes import export as export_route
@@ -19,6 +20,7 @@ from app.routes import task_schedule as task_schedule_route
 from app.routes import task as task_route
 from app.routes import user as user_route
 from app.routes import vuln as vuln_route
+from app.utils.resource_access import restrict_resource_query
 from app.utils import user as user_utils
 
 
@@ -157,6 +159,60 @@ class HighRiskApiContractTest(unittest.TestCase):
         )
         self.assertEqual("fixture", args["name"])
 
+    def test_task_result_filter_intersects_requested_task_with_owned_tasks(self):
+        tasks = MagicMock()
+        tasks.find.return_value = [{"_id": ObjectId(OWN_TASK_ID)}]
+        retained = MagicMock()
+        retained.find.return_value = []
+        with self.app.test_request_context(headers=self._headers()), \
+                patch("app.utils.conn_db", side_effect={"task": tasks, "retained_task_result_owner": retained}.__getitem__):
+            restricted = restrict_resource_query("site", {"task_id": TASK_ID})
+            restrict_resource_query("vuln", {})
+        self.assertEqual({"$and": [
+            {"task_id": {"$in": [TASK_ID, ObjectId(TASK_ID)]}},
+            {"task_id": {"$in": [OWN_TASK_ID, ObjectId(OWN_TASK_ID)]}},
+        ]}, restricted)
+        tasks.find.assert_called_once_with({"owner_username": "alice"}, {"_id": 1})
+        retained.find.assert_called_once_with({"owner_username": "alice"}, {"_id": 1})
+
+    def test_result_filter_keeps_deleted_task_results_without_overriding_live_owner(self):
+        tasks = MagicMock()
+        tasks.find.return_value = []
+        tasks.distinct.return_value = [ObjectId(TASK_ID)]
+        retained = MagicMock()
+        retained.find.return_value = [{"_id": ObjectId(OWN_TASK_ID)}, {"_id": ObjectId(TASK_ID)}]
+        with self.app.test_request_context(headers=self._headers()), \
+                patch("app.utils.conn_db", side_effect={"task": tasks, "retained_task_result_owner": retained}.__getitem__):
+            restricted = restrict_resource_query("site", {})
+        self.assertEqual({"task_id": {"$in": [OWN_TASK_ID, ObjectId(OWN_TASK_ID)]}}, restricted)
+        tasks.distinct.assert_called_once_with("_id", {"_id": {"$in": [ObjectId(OWN_TASK_ID), ObjectId(TASK_ID)]}})
+
+    def test_asset_filter_denies_results_without_an_accessible_scope(self):
+        scopes = MagicMock()
+        scopes.find.return_value = []
+        with self.app.test_request_context(headers=self._headers()), \
+                patch("app.utils.conn_db", return_value=scopes) as conn:
+            restricted = restrict_resource_query("asset_site", {})
+        self.assertEqual({"scope_id": {"$in": []}}, restricted)
+        conn.assert_called_once_with("asset_scope")
+
+    def test_partial_submission_returns_accepted_tasks_and_unsubmitted_targets(self):
+        error = BatchTaskSubmissionError(
+            [{"task_id": OWN_TASK_ID, "target": "first.test"}],
+            {"target": "second.test", "task_id": TASK_ID, "state": "unconfirmed", "message": "投递结果未确认"},
+            ["third.test"],
+        )
+        with patch.object(task_route, "submit_task_task", side_effect=error):
+            response = self.client.post(
+                "/api/task/", json={"name": "fixture", "target": "first.test,second.test,third.test"},
+                headers=self._headers(),
+            )
+        payload = response.get_json()
+        self.assertEqual(200, payload["code"])
+        self.assertEqual(OWN_TASK_ID, payload["items"][0]["task_id"])
+        self.assertEqual("unconfirmed", payload["submission"]["failed"]["state"])
+        self.assertEqual(["third.test"], payload["submission"]["unsubmitted"])
+
     def test_task_list_includes_legacy_tasks_only_for_single_user_install(self):
         self.user_collection.user_count = 1
         with patch.object(
@@ -210,13 +266,14 @@ class HighRiskApiContractTest(unittest.TestCase):
         delete_related.assert_not_called()
 
     def test_delete_allows_own_completed_task(self):
+        operations = MagicMock()
         with patch.object(
             task_route.TaskRepository,
             "find_by_id",
             return_value={"_id": TASK_ID, "owner_username": "alice", "status": "done"},
-        ), patch.object(task_route.TaskRepository, "delete_by_id") as delete_task, patch.object(
-            task_route.TaskRepository, "delete_related_data"
-        ) as delete_related:
+        ), patch.object(task_route.TaskRepository, "preserve_result_owner", operations.preserve), \
+                patch.object(task_route.TaskRepository, "delete_by_id", operations.delete), \
+                patch.object(task_route.TaskRepository, "delete_related_data", operations.delete_related):
             response = self.client.post(
                 "/api/task/delete/",
                 json={"task_id": [TASK_ID], "del_task_data": False},
@@ -225,8 +282,10 @@ class HighRiskApiContractTest(unittest.TestCase):
 
         self.assertEqual(200, response.status_code)
         self.assertEqual(200, response.get_json()["code"])
-        delete_task.assert_called_once_with(TASK_ID)
-        delete_related.assert_called_once_with(TASK_ID, False)
+        self.assertEqual(["preserve", "delete", "delete_related"], [call[0] for call in operations.mock_calls])
+        operations.preserve.assert_called_once_with(TASK_ID, "alice")
+        operations.delete.assert_called_once_with(TASK_ID)
+        operations.delete_related.assert_called_once_with(TASK_ID, False)
 
     def test_invalid_task_id_is_hidden_as_not_found_without_database_lookup(self):
         with patch.object(task_route.TaskRepository, "find_by_id") as find_task:
@@ -416,6 +475,7 @@ class HighRiskApiContractTest(unittest.TestCase):
 
     def test_asset_site_delete_targets_only_requested_record_ids(self):
         collection = MagicMock()
+        collection.find.return_value = [{"_id": ObjectId(OWN_TASK_ID)}]
         with patch.object(asset_site_route.utils, "conn_db", return_value=collection):
             response = self.client.post(
                 "/api/asset_site/delete/",
@@ -424,11 +484,20 @@ class HighRiskApiContractTest(unittest.TestCase):
             )
 
         self.assertEqual(200, response.get_json()["code"])
-        collection.delete_one.assert_called_once_with({"_id": ObjectId(TASK_ID)})
+        collection.delete_one.assert_called_once_with({"$and": [
+            {"_id": ObjectId(TASK_ID)},
+            {"scope_id": {"$in": [OWN_TASK_ID, ObjectId(OWN_TASK_ID)]}},
+        ]})
 
     def test_vulnerability_delete_targets_only_requested_record_ids(self):
         collection = MagicMock()
-        with patch.object(vuln_route.utils, "conn_db", return_value=collection):
+        tasks = MagicMock()
+        tasks.find.return_value = [{"_id": ObjectId(OWN_TASK_ID)}]
+        retained = MagicMock()
+        retained.find.return_value = []
+        with patch.object(vuln_route.utils, "conn_db", side_effect={
+            "vuln": collection, "task": tasks, "retained_task_result_owner": retained,
+        }.__getitem__):
             response = self.client.post(
                 "/api/vuln/delete/",
                 json={"_id": [TASK_ID]},
@@ -436,7 +505,10 @@ class HighRiskApiContractTest(unittest.TestCase):
             )
 
         self.assertEqual(200, response.get_json()["code"])
-        collection.delete_one.assert_called_once_with({"_id": ObjectId(TASK_ID)})
+        collection.delete_one.assert_called_once_with({"$and": [
+            {"_id": ObjectId(TASK_ID)},
+            {"task_id": {"$in": [OWN_TASK_ID, ObjectId(OWN_TASK_ID)]}},
+        ]})
 
     def test_asset_scope_rejects_invalid_domain_before_database_write(self):
         with patch.object(asset_scope_route, "conn") as conn:

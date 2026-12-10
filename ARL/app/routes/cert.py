@@ -98,7 +98,7 @@ class ARLCert(ARLResource):
         size = default_field.get("size", 10)
         orderby_list = default_field.get("order", [("_id", -1)])
         sort_doc = _build_sort_doc(orderby_list)
-        query = self.build_db_query(args)
+        query = self.restrict_query("cert", self.build_db_query(args))
 
         base_pipeline = [
             {"$match": query},
@@ -253,6 +253,6 @@ class DeleteARLCert(ARLResource):
         # 遍历删除每个证书
         for _id in id_list:
             query = {'_id': ObjectId(_id)}
-            utils.conn_db('cert').delete_one(query)
+            utils.conn_db('cert').delete_one(self.restrict_query("cert", query))
 
         return utils.build_ret(ErrorMsg.Success, {'_id': id_list})

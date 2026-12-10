@@ -581,6 +581,8 @@ class ARLUrl(ARLResource):
         sort_field, sort_direction = _normalize_order(order_list)
 
         query_info = _build_collection_queries(args)
+        query_info["nuclei_query"] = self.restrict_query("nuclei_result", query_info["nuclei_query"])
+        query_info["afrog_query"] = self.restrict_query("vuln", query_info["afrog_query"])
         base_collection, count_pipeline = _build_poc_scan_pipeline(query_info, count_only=True)
         if not base_collection:
             return {
@@ -642,16 +644,16 @@ class DeleteNucleiResult(ARLResource):
 
             query = {'_id': ObjectId(object_text)}
             if prefix in {"nuclei", "nuclei_result"}:
-                utils.conn_db('nuclei_result').delete_one(query)
+                utils.conn_db('nuclei_result').delete_one(self.restrict_query("nuclei_result", query))
                 continue
             if prefix == "afrog":
                 query["plg_type"] = "afrog"
-                utils.conn_db('vuln').delete_one(query)
+                utils.conn_db('vuln').delete_one(self.restrict_query("vuln", query))
                 continue
 
-            deleted = utils.conn_db('nuclei_result').delete_one(query)
+            deleted = utils.conn_db('nuclei_result').delete_one(self.restrict_query("nuclei_result", query))
             if deleted.deleted_count == 0:
                 query["plg_type"] = "afrog"
-                utils.conn_db('vuln').delete_one(query)
+                utils.conn_db('vuln').delete_one(self.restrict_query("vuln", query))
 
         return utils.build_ret(ErrorMsg.Success, {'_id': id_list})

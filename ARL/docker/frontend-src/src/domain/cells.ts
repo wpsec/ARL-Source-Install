@@ -92,7 +92,8 @@ export function formatModuleCellValue(moduleId: string, column: string, row: any
       return buildTaskOptionsSummary(row);
     }
     if (column === 'progress') {
-      return `${getTaskProgressPercent(row)}%`;
+      const progress = getTaskProgressPercent(row);
+      return progress === null ? '覆盖率未确认' : `${progress}%`;
     }
     if (column === 'start_time' || column === 'end_time') {
       return formatDateTimeCell(value);

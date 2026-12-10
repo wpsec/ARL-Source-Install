@@ -240,6 +240,6 @@ class DeleteARLAssetIP(ARLResource):
         for _id in id_list:
             query = {'_id': ObjectId(_id)}
             delete_ip_port_data("asset_ip", query)
-            utils.conn_db('asset_ip').delete_one(query)
+            utils.conn_db('asset_ip').delete_one(self.restrict_query("asset_ip", query))
 
         return utils.build_ret(ErrorMsg.Success, {'_id': id_list})

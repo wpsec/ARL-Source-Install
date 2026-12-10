@@ -56,6 +56,17 @@ export function sanitizeUiMessage(value: any, maxLength = 300): string {
   return `${text.slice(0, maxLength)}...`;
 }
 
+export function formatPartialTaskSubmission(data: any): string {
+  const submission = data?.submission;
+  const summary = sanitizeUiMessage(submission?.message);
+  if (!summary) return '';
+  const detail = sanitizeUiMessage(submission.failed?.message);
+  const unsubmitted = Array.isArray(submission.unsubmitted)
+    ? sanitizeUiMessage(submission.unsubmitted.join('、'))
+    : '';
+  return [summary, detail, unsubmitted && `未提交 ${unsubmitted}`].filter(Boolean).join('。');
+}
+
 export function extractErrorMessage(data: any): string {
   if (!data) return '请求失败';
   if (typeof data === 'string') return sanitizeUiMessage(data) || '请求失败';

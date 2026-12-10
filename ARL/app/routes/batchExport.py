@@ -214,7 +214,7 @@ class BatchExportIpPort(ARLResource):
             if not task_id:
                 continue
 
-            query = {"task_id": task_id}
+            query = self.restrict_query("ip", {"task_id": task_id})
             cursor = utils.conn_db('ip').find(
                 query,
                 {"ip": 1, "port_info": 1, "_port_info_storage": 1},

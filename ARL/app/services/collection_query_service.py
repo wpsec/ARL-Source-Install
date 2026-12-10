@@ -19,6 +19,7 @@ from app.services.ip_port_info_store import (
     hydrate_ip_documents,
     query_ip_documents,
 )
+from app.utils.resource_access import compatible_resource_ids, resource_access_filter, restrict_resource_query
 
 DEFAULT_QUERY_FIELD_NAMES = {"page", "size", "order", "_refresh"}
 EQUAL_FIELDS = {"task_id", "task_tag", "ip_type", "scope_id", "type", "classification"}
@@ -96,7 +97,7 @@ def get_task_ids_by_name(task_name, task_id_filter=None):
 
     task_ids = [
         str(item["_id"])
-        for item in conn("task").find({"name": name}, {"_id": 1})
+        for item in conn("task").find(restrict_resource_query("task", {"name": name}), {"_id": 1})
         if isinstance(item, dict) and item.get("_id") is not None
     ]
     allowed_task_ids = {
@@ -178,7 +179,7 @@ def build_db_query(args, ignored_fields=None):
             if key in EQUAL_FIELDS:
                 raw_text = args[key].strip()
                 if key in {"task_id", "scope_id"}:
-                    values = [item for item in re.split(r"[,\s]+", raw_text) if item]
+                    values = compatible_resource_ids(item for item in re.split(r"[,\s]+", raw_text) if item)
                     if len(values) > 1:
                         query_args[key] = {"$in": values}
                     elif len(values) == 1:
@@ -250,6 +251,7 @@ def build_collection_data(args, collection, item_builder, query_serializer):
     working_args = args.copy()
     refresh_cache = parse_refresh_flag(working_args.pop("_refresh", None))
     raw_args = working_args.copy()
+    access_filter = resource_access_filter(collection) if collection != "task" else {}
 
     is_export = bool(working_args.get("_export", False))
     default_field = get_default_field(working_args)
@@ -279,8 +281,11 @@ def build_collection_data(args, collection, item_builder, query_serializer):
             if collection == "task":
                 task_name_query = {"name": task_name}
             else:
-                task_name_query = {"task_id": {"$in": get_task_ids_by_name(task_name)}}
+                task_name_query = {"task_id": {"$in": compatible_resource_ids(get_task_ids_by_name(task_name))}}
             query = {"$and": [query, task_name_query]} if query else task_name_query
+        serialized_query = query_serializer(query)
+        if access_filter:
+            query = {"$and": [query, access_filter]} if query else access_filter
 
         has_port_filter = collection in {"ip", "asset_ip"} and _contains_port_filter(query)
         if has_port_filter:
@@ -306,7 +311,6 @@ def build_collection_data(args, collection, item_builder, query_serializer):
                 items_source = result
 
         items = item_builder(items_source)
-        serialized_query = query_serializer(query)
 
         return {
             "page": page,
@@ -326,6 +330,7 @@ def build_collection_data(args, collection, item_builder, query_serializer):
         "size": size,
         "order": orderby_list,
         "args": raw_args,
+        "access": access_filter,
     }
     cache_key = build_cache_key(
         "route:build_data:{}".format(collection),

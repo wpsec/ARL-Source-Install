@@ -20,7 +20,8 @@ from flask_restx import Namespace
 from app.utils import get_logger, auth
 from app.utils.device import human_size
 from app import utils
-from app.modules import ErrorMsg
+from app.modules import ErrorMsg, TaskStatus
+from app.utils.resource_access import resource_access_filter, restrict_resource_query
 from . import ARLResource, conn
 from .service import count_service_records
 
@@ -112,7 +113,7 @@ def _count_documents(collection: str, query=None) -> int:
     统计集合文档数量（异常时返回 0）
     """
     try:
-        return conn(collection).count_documents(query or {})
+        return conn(collection).count_documents(restrict_resource_query(collection, query or {}))
     except Exception as e:
         logger.debug("count %s failed: %s", collection, e)
         return 0
@@ -128,7 +129,7 @@ def _count_active_tasks() -> int:
         "task",
         {
             "status": {
-                "$nin": ["done", "stop", "error"]
+                "$nin": list(TaskStatus.TERMINAL)
             }
         },
     )
@@ -369,6 +370,7 @@ def _build_risk_distribution():
     }
     try:
         pipeline = [
+            {"$match": resource_access_filter("vuln")},
             {"$project": {"severity": {"$toLower": {"$ifNull": ["$severity", "info"]}}}},
             {"$group": {"_id": "$severity", "count": {"$sum": 1}}}
         ]
@@ -643,7 +645,7 @@ def _build_recent_task_summary_logs(limit=DEFAULT_RECENT_LOG_LIMIT):
 
     try:
         task_limit = max(24, safe_limit * 3)
-        for task in conn("task").find({}, projection).sort("_id", -1).limit(task_limit):
+        for task in conn("task").find(resource_access_filter("task"), projection).sort("_id", -1).limit(task_limit):
             task_name = _truncate_text(task.get("name", "未命名任务"), max_len=36)
             task_type_text = _human_task_type(task.get("type", ""))
             task_status = str(task.get("status", "")).strip()
@@ -837,7 +839,7 @@ def _build_recent_logs(limit=DEFAULT_RECENT_LOG_LIMIT):
     """
     构建实时扫描日志（优先读取 arl_worker.log，缺失时回退任务摘要）。
     """
-    worker_logs = _build_recent_worker_file_logs(limit=limit)
+    worker_logs = [] if resource_access_filter("task") else _build_recent_worker_file_logs(limit=limit)
     if worker_logs:
         return worker_logs
     return _build_recent_task_summary_logs(limit=limit)

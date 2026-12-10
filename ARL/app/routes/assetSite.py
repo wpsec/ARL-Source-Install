@@ -156,7 +156,8 @@ class ARLAssetSite(ARLResource):
         policy_id = args.pop("policy_id")
 
         # 验证资产组是否存在
-        scope_data = utils.conn_db('asset_scope').find_one({"_id": ObjectId(scope_id)})
+        scope_query = self.restrict_query("asset_scope", {"_id": ObjectId(scope_id)})
+        scope_data = utils.conn_db('asset_scope').find_one(scope_query)
         if not scope_data:
             return utils.build_ret(ErrorMsg.NotFoundScopeID, {"scope_id": scope_id})
 
@@ -321,7 +322,7 @@ class DeleteARLAssetSite(ARLResource):
         # 遍历删除每个站点
         for _id in id_list:
             query = {'_id': ObjectId(_id)}
-            utils.conn_db('asset_site').delete_one(query)
+            utils.conn_db('asset_site').delete_one(self.restrict_query("asset_site", query))
 
         return utils.build_ret(ErrorMsg.Success, {'_id': id_list})
 
@@ -359,7 +360,7 @@ class ARLSaveResultSet(ARLResource):
         query = self.build_db_query(args)
         
         # 查询所有站点URL
-        items = utils.conn_db('asset_site').distinct("site", query)
+        items = utils.conn_db('asset_site').distinct("site", self.restrict_query("asset_site", query))
 
         # 去除URL中的文件名，只保留到路径
         items = list(set([utils.url.cut_filename(x) for x in items]))
@@ -370,6 +371,7 @@ class ARLSaveResultSet(ARLResource):
         # 保存到结果集
         data = {
             "items": items,
+            "owner_username": utils.request_owner_username(),
             "type": "asset_site",
             "total": len(items)
         }
@@ -426,6 +428,7 @@ class AddAssetSiteTagARL(ARLResource):
 
         # 验证站点是否存在
         query = {"_id": ObjectId(site_id)}
+        query = self.restrict_query("asset_site", query)
         data = utils.conn_db('asset_site').find_one(query)
         if not data:
             return utils.build_ret(ErrorMsg.SiteIdNotFound, {"site_id": site_id})
@@ -492,6 +495,7 @@ class DeleteAssetSiteTagARL(ARLResource):
 
         # 验证站点是否存在
         query = {"_id": ObjectId(site_id)}
+        query = self.restrict_query("asset_site", query)
         data = utils.conn_db('asset_site').find_one(query)
         if not data:
             return utils.build_ret(ErrorMsg.SiteIdNotFound, {"site_id": site_id})

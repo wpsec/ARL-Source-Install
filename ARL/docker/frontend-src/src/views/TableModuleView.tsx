@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import {
   buildFilterSignature,
+  formatPartialTaskSubmission,
   normalizeListData,
   normalizeRowIdValue,
   requestApi,
@@ -2100,6 +2101,8 @@ export function TableModuleView({
 
     if (action.download) {
       setSuccess(`已触发下载: ${result?.data?.fileName || '导出文件'}`);
+    } else if (result?.submission) {
+      setError(formatPartialTaskSubmission(result));
     } else {
       setSuccess(result?.message ? `执行成功: ${result.message}` : '执行成功');
     }
@@ -4038,6 +4041,7 @@ export function TableModuleView({
                         }
 
                         if (module.id === 'task' && column === 'progress') {
+                          const progress = getTaskProgressPercent(row);
                           return (
                             <td key={column} className="px-4 py-3 align-middle text-sm whitespace-nowrap text-center" style={columnStyle}>
                               <div className="mx-auto w-[170px] space-y-1 text-left">
@@ -4045,12 +4049,14 @@ export function TableModuleView({
                                   <span className="font-semibold text-content-muted">进度</span>
                                   <span className="font-semibold text-base-content">{formatModuleCellValue(module.id, column, row)}</span>
                                 </div>
-                                <div className="h-2 bg-base-100 rounded-full border border-base-300 overflow-hidden">
-                                  <div
-                                    className="h-full bg-primary rounded-full transition-all duration-300"
-                                    style={{ width: `${getTaskProgressPercent(row)}%` }}
-                                  />
-                                </div>
+                                {progress !== null && (
+                                  <div className="h-2 bg-base-100 rounded-full border border-base-300 overflow-hidden">
+                                    <div
+                                      className="h-full bg-primary rounded-full transition-all duration-300"
+                                      style={{ width: `${progress}%` }}
+                                    />
+                                  </div>
+                                )}
                               </div>
                             </td>
                           );

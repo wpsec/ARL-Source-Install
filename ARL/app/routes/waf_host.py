@@ -178,7 +178,7 @@ class ARLWafHost(ARLResource):
             task_query["name"] = task_name
 
         task_cursor = utils.conn_db("task").find(
-            task_query,
+            self.restrict_query("task", task_query),
             {
                 "_id": 1,
                 "name": 1,

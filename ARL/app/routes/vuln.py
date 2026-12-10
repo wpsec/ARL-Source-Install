@@ -135,6 +135,6 @@ class DeleteARLVuln(ARLResource):
         # 遍历删除每个漏洞记录
         for _id in id_list:
             query = {'_id': ObjectId(_id)}
-            utils.conn_db('vuln').delete_one(query)
+            utils.conn_db('vuln').delete_one(self.restrict_query("vuln", query))
 
         return utils.build_ret(ErrorMsg.Success, {'_id': id_list})

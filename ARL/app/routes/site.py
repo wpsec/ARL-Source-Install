@@ -245,7 +245,7 @@ class ARLSaveResultSet(ARLResource):
             "type": "site",
             "total": len(items)
         }
-        result = ResultSetRepository.insert(items=data["items"], result_type=data["type"])
+        result = ResultSetRepository.insert(data["items"], data["type"], utils.request_owner_username())
 
         ret_data = {
             "result_set_id": str(result.inserted_id),

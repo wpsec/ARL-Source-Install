@@ -109,6 +109,8 @@ export function getTaskStatusLabel(rawStatus: any, options: { showRunningStage?:
   if (!rawText) return '未知';
   const normalized = rawText.toLowerCase();
   if (/^\w+\s+\d+\/\d+$/i.test(normalized)) return rawText;
+  if (normalized === 'done_pending') return '已结束（仍有积压）';
+  if (normalized === 'done_degraded') return '已结束（收尾降级）';
   const normalizedStatus = normalizeTaskStatus(rawStatus);
   if (normalizedStatus === 'waiting') return '等待中';
   if (normalizedStatus === 'running') {
@@ -478,13 +480,11 @@ export function buildTaskExecutionDurationInfo(row: any, nowMs: number): {
   };
 }
 
-export function getTaskProgressPercent(row: any): number {
-  const status = String(row?.status || '').toLowerCase();
-  // done 家族(done/done_pending/done_degraded)统一按完成计进度；
-  // 积压与降级证据在阶段指标中展示，进度条不重复表达。
+export function getTaskProgressPercent(row: any): number | null {
+  const status = String(row?.status || '').trim().toLowerCase();
+  if (['done_pending', 'done_degraded', 'error', 'stop'].includes(status)) return null;
   if (normalizeTaskStatus(row?.status) === 'done') return 100;
   if (status === 'waiting') return 0;
-  if (status === 'error' || status === 'stop') return 100;
 
   const ratioMatch = status.match(/(\d+)\s*\/\s*(\d+)/);
   if (ratioMatch) {

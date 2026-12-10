@@ -8,7 +8,6 @@
 from datetime import datetime, timedelta
 from pathlib import Path
 from collections import Counter
-from functools import lru_cache
 import json
 import os
 import re
@@ -33,6 +32,7 @@ from app.services.ai_config_service import AIConfigService
 from app.services.ai_prompt_sop_service import AIPromptSopService
 from app.services.service_api_provider_test_service import ServiceApiProviderTestService
 from app.services.ai_provider_test_service import AIProviderTestService
+from app.utils.resource_access import restrict_resource_query
 from app.modules import ErrorMsg
 from app.utils import auth, get_logger
 from . import ARLResource
@@ -1518,17 +1518,19 @@ def _load_ai_denoise_persisted_result(task_id, module_id, row_key, data_id=''):
     else:
         return None
 
-    result = utils.conn_db(AI_DENOISE_RESULT_COLLECTION).find_one(query)
+    result = utils.conn_db(AI_DENOISE_RESULT_COLLECTION).find_one(
+        restrict_resource_query(AI_DENOISE_RESULT_COLLECTION, query)
+    )
     if isinstance(result, dict):
         return result
 
     if row_key_text and data_id_text:
         return utils.conn_db(AI_DENOISE_RESULT_COLLECTION).find_one(
-            {
+            restrict_resource_query(AI_DENOISE_RESULT_COLLECTION, {
                 'task_id': task_id_text,
                 'module_id': module_id_text,
                 'data_id': data_id_text,
-            }
+            })
         )
     return None
 
@@ -1595,7 +1597,7 @@ def _resolve_task_ai_denoise_runtime_status(task_id, cache_dict):
     if ObjectId.is_valid(task_id_text):
         query_id = ObjectId(task_id_text)
     task_doc = utils.conn_db('task').find_one(
-        {'_id': query_id},
+        restrict_resource_query("task", {'_id': query_id}),
         {'_id': 1, 'status': 1, 'ai_denoise_status.status': 1}
     )
     task_status = ''
@@ -1622,7 +1624,7 @@ def _resolve_task_ai_denoise_flag(task_id, cache_dict):
         query_id = ObjectId(task_id_text)
 
     task_doc = utils.conn_db('task').find_one(
-        {'_id': query_id},
+        restrict_resource_query("task", {'_id': query_id}),
         {'_id': 1, 'options.ai_denoise': 1}
     )
     if not isinstance(task_doc, dict):
@@ -1842,7 +1844,6 @@ def _normalize_site_origin(value):
     return text.rstrip('/')
 
 
-@lru_cache(maxsize=2048)
 def _lookup_ai_denoise_site_summary(task_id_text, site_origin):
     task_id_value = str(task_id_text or '').strip()
     site_text = str(site_origin or '').strip()
@@ -1854,10 +1855,11 @@ def _lookup_ai_denoise_site_summary(task_id_text, site_origin):
         if ObjectId.is_valid(task_id_value):
             query_value = {'$in': [task_id_value, ObjectId(task_id_value)]}
         doc = utils.conn_db('site').find_one(
-            {'task_id': query_value, 'site': site_text},
+            restrict_resource_query("site", {'task_id': query_value, 'site': site_text}),
             {'site': 1, 'title': 1, 'finger': 1},
         )
-    except Exception:
+    except Exception as exc:
+        logger.debug("AI site summary lookup failed error_type=%s", type(exc).__name__)
         return {}
 
     if not isinstance(doc, dict):

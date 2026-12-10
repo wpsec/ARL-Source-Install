@@ -136,6 +136,11 @@ services:
       - ./dicts/file_leak:/code/app/dicts/custom/file_leak
       - ../../tools:/code/tools:ro
     entrypoint: ["start_worker.sh"]
+    healthcheck:
+      test: ["CMD", "start_worker.sh", "--readiness"]
+      interval: 10s
+      timeout: 3s
+      retries: 1
 
     environment:
       - LANG=en_US.UTF-8
@@ -224,6 +229,11 @@ services:
       - ./dicts/file_leak:/code/app/dicts/custom/file_leak
       - ../../tools:/code/tools:ro
     entrypoint: ["start_worker.sh"]
+    healthcheck:
+      test: ["CMD", "start_worker.sh", "--readiness"]
+      interval: 10s
+      timeout: 3s
+      retries: 1
     environment:
       - LANG=en_US.UTF-8
       - TZ=Asia/Shanghai

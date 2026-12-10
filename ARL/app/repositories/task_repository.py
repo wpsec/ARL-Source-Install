@@ -11,6 +11,7 @@ from app import utils
 
 class TaskRepository(object):
     collection_name = "task"
+    retained_result_owner_collection = "retained_task_result_owner"
     RELATED_COLLECTIONS = (
         "cert",
         "domain",
@@ -64,11 +65,24 @@ class TaskRepository(object):
         )
 
     @classmethod
+    def preserve_result_owner(cls, task_id, owner_username):
+        # 删除任务元数据前保留访问依据，否则已有结果会失去归属。
+        utils.conn_db(cls.retained_result_owner_collection).update_one(
+            {"_id": cls._normalize_object_id(task_id)},
+            {"$setOnInsert": {"owner_username": owner_username}},
+            upsert=True,
+        )
+
+    @classmethod
     def delete_related_data(cls, task_id, delete_asset_data=False):
         """按任务删除关联数据，保留任务删除接口原有的两档语义。"""
         task_id_text = str(task_id or "").strip()
         if not task_id_text:
             return {}
+        query = {"task_id": task_id_text}
+        if ObjectId.is_valid(task_id_text):
+            object_id = ObjectId(task_id_text)
+            query = {"task_id": {"$in": list(dict.fromkeys((task_id_text, str(object_id), object_id)))}}
 
         # 执行账本属恢复元数据，不随资产数据开关保留，任务删除即清理。
         collection_names = ["ai_denoise_result", "task_stage_ledger"]
@@ -77,6 +91,6 @@ class TaskRepository(object):
 
         deleted = {}
         for collection_name in collection_names:
-            result = utils.conn_db(collection_name).delete_many({"task_id": task_id_text})
+            result = utils.conn_db(collection_name).delete_many(query)
             deleted[collection_name] = int(getattr(result, "deleted_count", 0) or 0)
         return deleted

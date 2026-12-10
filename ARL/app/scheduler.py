@@ -648,6 +648,11 @@ def run_forever():
         except Exception:
             logger.exception("expired worker execution recovery failed")
 
+        try:
+            celerytask.recover_unconfirmed_task_submissions()
+        except Exception:
+            logger.exception("unconfirmed task submission recovery failed")
+
         # logger.debug(time.time())
         # sleep 时间不能超过60S，Github 里的任务可能运行不了。
         # 休眠58秒后继续下一轮调度检查

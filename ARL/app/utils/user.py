@@ -100,6 +100,24 @@ def can_access_owned_resource(owner_username, principal=None):
         return False
 
 
+def owned_resource_filter(principal):
+    """把与单条资源一致的归属规则带入集合查询。"""
+    if not Config.AUTH or (principal and principal.get("type") == "api"):
+        return {}
+
+    username = str((principal or {}).get("username") or "").strip()
+    if not username:
+        return {"_id": {"$in": []}}
+    if can_access_owned_resource("", principal=principal):
+        return {"$or": [
+            {"owner_username": username},
+            {"owner_username": {"$exists": False}},
+            {"owner_username": None},
+            {"owner_username": ""},
+        ]}
+    return {"owner_username": username}
+
+
 
 def user_logout(token):
     if user_login_header():

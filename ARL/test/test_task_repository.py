@@ -34,6 +34,10 @@ try:
             def __repr__(self):
                 return "ObjectId({!r})".format(self.value)
 
+            @staticmethod
+            def is_valid(value):
+                return len(value) == 24 and all(char in "0123456789abcdefABCDEF" for char in value)
+
         fake_bson.ObjectId = ObjectId
         sys.modules["bson"] = fake_bson
     _SPEC.loader.exec_module(_MODULE)
@@ -54,8 +58,9 @@ class _Collection(object):
         self.calls.append(("find_one", args))
         return {"_id": args[0]["_id"]}
 
-    def update_one(self, *args):
+    def update_one(self, *args, **kwargs):
         self.calls.append(("update_one", args))
+        self.update_options = kwargs
         return "updated"
 
     def find_one_and_replace(self, *args):
@@ -68,6 +73,17 @@ class _Collection(object):
 
 
 class TestTaskRepository(unittest.TestCase):
+    def test_preserve_result_owner_is_idempotent_and_uses_the_original_task_identity(self):
+        collection = _Collection()
+        with patch.object(_MODULE.utils, "conn_db", return_value=collection) as conn_db:
+            TaskRepository.preserve_result_owner("65f000000000000000000001", "alice")
+        conn_db.assert_called_once_with("retained_task_result_owner")
+        operation, args = collection.calls[0]
+        self.assertEqual("update_one", operation)
+        self.assertEqual("ObjectId('65f000000000000000000001')", repr(args[0]["_id"]))
+        self.assertEqual({"$setOnInsert": {"owner_username": "alice"}}, args[1])
+        self.assertEqual({"upsert": True}, collection.update_options)
+
     def test_task_operations_use_task_collection_and_object_id(self):
         collection = _Collection()
         with patch.object(_MODULE.utils, "conn_db", return_value=collection) as conn_db:

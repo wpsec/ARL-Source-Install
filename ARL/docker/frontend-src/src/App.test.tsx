@@ -195,6 +195,50 @@ describe('App 鉴权流转', () => {
     await waitFor(() => expect(document.querySelector('dialog[open]')).toBeNull());
   });
 
+  it('全局批量新建部分成功时显示已确认和未提交的数量', async () => {
+    localStorage.setItem('arl-token', 'tk-existing');
+    installFetchMock({
+      routes: {
+        '/api_console/scan_config/': [200, {
+          code: 200, data: {
+            scan_config: { domain_dict: '/dict/domain.txt', file_leak_dict: '/dict/file.txt' },
+            available_domain_dicts: [{ label: 'domain', path: '/dict/domain.txt', source: 'custom', exists: true }],
+            available_file_leak_dicts: [{ label: 'file', path: '/dict/file.txt', source: 'custom', exists: true }],
+          },
+        }],
+      },
+    });
+    const defaultFetch = globalThis.fetch;
+    const partialNotice = '已确认 1 项，second.test 投递结果未确认，1 项未提交';
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === 'POST' && url.includes('/task/')) {
+        return Promise.resolve(makeHttpResponse(200, {
+          code: 200,
+          message: partialNotice,
+          items: [{ task_id: 'fixture-accepted' }],
+          submission: { message: partialNotice, unsubmitted: ['third.test'] },
+        }));
+      }
+      return defaultFetch(url, init);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    renderApp();
+    await screen.findByRole('heading', { name: '我的仪表盘' });
+
+    fireEvent.click(screen.getAllByRole('button', { name: '新建任务' }).at(-1)!);
+    await waitFor(() => expect(document.querySelector('dialog[open]')).toBeTruthy());
+    fireEvent.change(screen.getByPlaceholderText('例如：生产资产扫描-03'), { target: { value: '批量测试' } });
+    fireEvent.change(screen.getByPlaceholderText(/api\.example\.com/), { target: { value: 'first.test\nsecond.test\nthird.test' } });
+    fireEvent.click(screen.getByRole('button', { name: '执行' }));
+
+    const notice = await screen.findByText(`${partialNotice}。未提交 third.test`);
+    expect(notice.closest('[role="alert"]')).toBeTruthy();
+    expect(screen.queryByText(`执行成功: ${partialNotice}`)).toBeNull();
+    expect(fetchMock.mock.calls.filter(([url, options]) => options?.method === 'POST' && url.includes('/task/'))).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: '关闭提交提示' }));
+    expect(screen.queryByText(`${partialNotice}。未提交 third.test`)).toBeNull();
+  });
+
   it('侧边栏切换视图会写入激活模块（localStorage 持久化）', async () => {
     localStorage.setItem('arl-token', 'tk-existing');
     installFetchMock();

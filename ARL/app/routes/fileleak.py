@@ -171,6 +171,6 @@ class DeleteARLFileleak(ARLResource):
         # 遍历删除每个文件泄露记录
         for _id in id_list:
             query = {'_id': ObjectId(_id)}
-            utils.conn_db('fileleak').delete_one(query)
+            utils.conn_db('fileleak').delete_one(self.restrict_query("fileleak", query))
 
         return utils.build_ret(ErrorMsg.Success, {'_id': id_list})

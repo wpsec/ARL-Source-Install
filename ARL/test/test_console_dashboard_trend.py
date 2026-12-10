@@ -58,6 +58,13 @@ def _load_console_module():
 
     modules_module = types.ModuleType("app.modules")
     modules_module.ErrorMsg = types.SimpleNamespace(Success=200)
+    modules_module.TaskStatus = types.SimpleNamespace(
+        TERMINAL=("done", "done_pending", "done_degraded", "stop", "error"),
+    )
+
+    resource_access_module = types.ModuleType("app.utils.resource_access")
+    resource_access_module.resource_access_filter = lambda collection: {}
+    resource_access_module.restrict_resource_query = lambda collection, query: query
 
     routes_module = types.ModuleType("app.routes")
     routes_module.__path__ = []
@@ -81,6 +88,7 @@ def _load_console_module():
         ("app", app_module),
         ("app.utils", utils_module),
         ("app.utils.device", utils_device_module),
+        ("app.utils.resource_access", resource_access_module),
         ("app.modules", modules_module),
         ("app.routes", routes_module),
         ("app.routes.service", service_module),

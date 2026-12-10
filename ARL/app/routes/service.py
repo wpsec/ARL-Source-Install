@@ -17,6 +17,7 @@ from app.utils import conn_db, get_logger, auth
 from . import base_query_fields, ARLResource, get_arl_parser
 from app.services.collection_query_service import get_task_ids_by_name
 from app.services.ip_port_info_store import iter_hydrated_ip_documents
+from app.utils.resource_access import restrict_resource_query
 
 ns = Namespace('service', description="系统服务信息")
 
@@ -97,7 +98,7 @@ def _fallback_service_rows(args=None):
     rows = []
     seen = set()
 
-    cursor = conn_db("ip").find(ip_query, SERVICE_FALLBACK_PROJECTION).sort([("_id", -1)])
+    cursor = conn_db("ip").find(restrict_resource_query("ip", ip_query), SERVICE_FALLBACK_PROJECTION).sort([("_id", -1)])
     for ip_item in iter_hydrated_ip_documents("ip", cursor):
         if not isinstance(ip_item, dict):
             continue
@@ -217,13 +218,13 @@ def _service_collection_has_records(args):
     query = {}
     if task_ids:
         query["task_id"] = task_ids[0] if len(task_ids) == 1 else {"$in": task_ids}
-    return conn_db("service").count_documents(query) > 0
+    return conn_db("service").count_documents(restrict_resource_query("service", query)) > 0
 
 
 def count_service_records():
     """返回与服务列表一致的记录数，供控制台统计使用。"""
     try:
-        service_count = conn_db("service").count_documents({})
+        service_count = conn_db("service").count_documents(restrict_resource_query("service", {}))
         return service_count if service_count > 0 else len(_fallback_service_rows())
     except Exception as exc:
         logger.warning("统计服务记录失败: %s", exc)

@@ -226,6 +226,6 @@ class DeleteARLIP(ARLResource):
         for _id in id_list:
             query = {'_id': ObjectId(_id)}
             delete_ip_port_data("ip", query)
-            utils.conn_db('ip').delete_one(query)
+            utils.conn_db('ip').delete_one(self.restrict_query("ip", query))
 
         return utils.build_ret(ErrorMsg.Success, {'_id': id_list})

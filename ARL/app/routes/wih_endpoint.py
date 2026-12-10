@@ -73,6 +73,7 @@ class DeleteARLWihEndpoint(ARLResource):
         id_list = args.pop('_id', [])
 
         for _id in id_list:
-            utils.conn_db('wih_endpoint').delete_one({'_id': ObjectId(_id)})
+            query = self.restrict_query("wih_endpoint", {"_id": ObjectId(_id)})
+            utils.conn_db('wih_endpoint').delete_one(query)
 
         return utils.build_ret(ErrorMsg.Success, {'_id': id_list})

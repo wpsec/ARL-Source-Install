@@ -1,9 +1,11 @@
 import unittest
+from types import SimpleNamespace
 from bson import ObjectId
 from unittest.mock import MagicMock, patch
 
-from app.helpers.task import restart_task, submit_task
-from app.modules import AssetScopeType, TaskStatus, TaskType
+from app.helpers.task import BatchTaskSubmissionError, TaskDispatchError, restart_task, submit_task, submit_task_task
+from app.celerytask import _mark_task_started_best_effort
+from app.modules import AssetScopeType, CeleryAction, TaskStatus, TaskType
 from app.scheduler import _should_dispatch_monitor_heavy_queue, submit_job
 
 
@@ -31,6 +33,43 @@ class TestQueueDispatch(unittest.TestCase):
 
         collection.insert_one.side_effect = fake_insert_one
         return collection
+
+    def test_post_publish_write_failure_keeps_the_task_record(self):
+        task_id = "65f000000000000000000001"
+        collection = self._build_task_collection(task_id)
+        collection.update_one.side_effect = [RuntimeError("synthetic write failure"), MagicMock()]
+        with patch("app.helpers.task.utils.conn_db", return_value=collection), \
+                patch("app.celerytask.arl_task.delay", return_value="mock-message"):
+            with self.assertRaises(TaskDispatchError) as raised:
+                submit_task(self._build_task_data())
+        self.assertEqual(raised.exception.task_id, task_id)
+        self.assertEqual(raised.exception.state, "unconfirmed")
+        collection.delete_one.assert_not_called()
+        self.assertEqual(collection.update_one.call_args.args[1]["$set"]["status"], TaskStatus.ERROR)
+
+    def test_batch_failure_preserves_previous_submissions_and_remaining_targets(self):
+        accepted = {"task_id": "accepted"}
+        pending = TaskDispatchError("uncertain", "投递结果未确认", "unconfirmed")
+        with patch("app.helpers.task.get_ip_domain_list", return_value=([], ["one.test", "two.test", "three.test"])), \
+                patch("app.helpers.task.build_task_data", return_value={}), \
+                patch("app.helpers.task.submit_task", side_effect=[accepted, pending]) as submit:
+            with self.assertRaises(BatchTaskSubmissionError) as raised:
+                submit_task_task("fixture", "fixture", {})
+        self.assertEqual([accepted], raised.exception.submitted)
+        self.assertEqual("uncertain", raised.exception.failed["task_id"])
+        self.assertEqual(["three.test"], raised.exception.unsubmitted)
+        self.assertEqual(2, submit.call_count)
+
+    def test_tracked_delivery_requires_a_successful_worker_claim(self):
+        data = {"task_id": "65f000000000000000000001", "dispatch_state": "pending"}
+        collection = MagicMock()
+        collection.update_one.return_value.modified_count = 0
+        broker_task = SimpleNamespace(request=SimpleNamespace(hostname="fixture-worker", id="fixture-message"))
+        with patch("app.celerytask.utils.conn_db", return_value=collection), \
+                patch("app.celerytask.celery", SimpleNamespace(current_task=broker_task)):
+            self.assertIs(False, _mark_task_started_best_effort(CeleryAction.DOMAIN_TASK, data))
+        self.assertEqual({"$in": ["pending", "confirmed"]}, collection.update_one.call_args.args[0]["dispatch_state"])
+        collection.find_one.assert_not_called()
 
     def test_submit_task_routes_web_heavy_domain_task_to_arlweb(self):
         task_collection = self._build_task_collection("65f000000000000000000001")

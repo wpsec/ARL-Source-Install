@@ -507,6 +507,29 @@ def recover_expired_worker_executions():
         )
 
 
+def recover_unconfirmed_task_submissions():
+    """为提交进程中断留下的记录建立终态，防止过期消息执行。"""
+    now = utils.curr_date()
+    message = "投递确认超时，请核对任务记录"
+    result = utils.conn_db("task").update_many(
+        {
+            "status": TaskStatus.WAITING,
+            "dispatch_state": "pending",
+            "dispatch_started_ts": {"$lte": int(time.time()) - _WAITING_ORPHAN_GRACE_SEC},
+        },
+        {"$set": {
+            "status": TaskStatus.ERROR,
+            "dispatch_state": "unconfirmed",
+            "end_time": now,
+            "stop_reason": message,
+            "last_error": {"stage": "dispatch", "time": now, "message": message},
+        }},
+    )
+    if result.modified_count:
+        logger.warning("投递确认超时 count:%s", result.modified_count)
+    return result.modified_count
+
+
 def _guess_waiting_task_dispatch_ts(item):
     """
     推断 waiting 任务的派发时间戳，优先使用 dispatch_ts，兼容历史数据回退 ObjectId 时间。
@@ -1890,9 +1913,10 @@ def _mark_task_started_best_effort(action, data):
     if not isinstance(data, dict):
         return
 
+    requires_receipt = data.get("dispatch_state") == "pending"
     task_id = str(data.get("task_id", "") or "").strip()
     if not task_id:
-        return
+        return False if requires_receipt else None
 
     # GitHub 任务单独落库到 github_task，其它任务落在 task。
     collection = "task"
@@ -1904,6 +1928,9 @@ def _mark_task_started_best_effort(action, data):
         request = getattr(getattr(celery, "current_task", None), "request", None)
         owner = str(getattr(request, "hostname", "") or "").strip()
         celery_id = str(getattr(request, "id", "") or "").strip()
+        if requires_receipt and not (owner and celery_id):
+            logger.warning("缺少 Worker 执行归属 task_id:%s", task_id)
+            return False
         fields = {"status": "running", "start_time": utils.curr_date()}
         if owner and celery_id:
             fields["worker_execution"] = {
@@ -1912,11 +1939,18 @@ def _mark_task_started_best_effort(action, data):
                 "celery_id": celery_id,
                 "heartbeat_ts": int(time.time()),
             }
+            if requires_receipt:
+                fields["dispatch_state"] = "received"
+                fields["dispatch_received_at"] = fields["start_time"]
+                fields["celery_id"] = celery_id
         task_store = utils.conn_db(collection)
-        result = task_store.update_one(
-            {"_id": object_id, "status": "waiting"}, {"$set": fields}
-        )
+        claim_filter = {"_id": object_id, "status": "waiting"}
+        if requires_receipt:
+            claim_filter["dispatch_state"] = {"$in": ["pending", "confirmed"]}
+        result = task_store.update_one(claim_filter, {"$set": fields})
         if not result.modified_count:
+            if requires_receipt:
+                return False
             # 深度阶段、同步和 AI 后处理共享任务记录；它们不参与主任务领取。
             if owner and celery_id and action in (
                 CeleryAction.DOMAIN_TASK, CeleryAction.IP_TASK, CeleryAction.RUN_RISK_CRUISING,
@@ -1942,6 +1976,8 @@ def _mark_task_started_best_effort(action, data):
             "mark task started failed collection:%s task_id:%s action:%s error:%s",
             collection, task_id, action, safe_error_text(exc),
         )
+        if requires_receipt:
+            return False
 
 
 def _refresh_worker_execution(stop, task_store, query):

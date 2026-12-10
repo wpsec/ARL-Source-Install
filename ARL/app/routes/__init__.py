@@ -39,6 +39,7 @@ from app.services.collection_query_service import (
     normalize_task_status_query as normalize_task_status_query_service,
     parse_refresh_flag as parse_refresh_flag_service,
 )
+from app.utils.resource_access import restrict_resource_query
 
 # 基础查询字段定义
 # 这些字段用于分页、排序等通用查询功能
@@ -153,6 +154,8 @@ class ARLResource(Resource):
     - 分页数据构建
     - 数据导出
     """
+
+    restrict_query = staticmethod(restrict_resource_query)
     
     @staticmethod
     def normalize_task_status_query(collection, args, query):
@@ -431,15 +434,11 @@ class ARLResource(Resource):
         filed_name = _type_map_field_name.get(_type, "")
 
         # 遍历每个任务ID，查询并合并数据
-        for task_id in task_id_list:
-            if not filed_name:
-                continue
-            if not task_id:
-                continue
-            query = {"task_id": task_id}
+        if filed_name and task_id_list:
+            query = {"task_id": {"$in": [task_id for task_id in task_id_list if task_id]}}
             if _type == "fileleak":
                 query["source"] = {"$ne": CollectSource.WIH_URL_PROBE}
-            items = conn(_type).distinct(filed_name, query)
+            items = conn(_type).distinct(filed_name, self.restrict_query(_type, query))
             items_set |= set(items)
 
         return self.send_file(items_set, _type)
@@ -466,13 +465,9 @@ class ARLResource(Resource):
         filed_name = _type_map_field_name.get(_type, "")
 
         # 遍历每个资产范围ID，查询并合并数据
-        for scope_id in scope_id_list:
-            if not filed_name:
-                continue
-            if not scope_id:
-                continue
-            query = {"scope_id": scope_id}
-            items = conn(_type).distinct(filed_name, query)
+        if filed_name and scope_id_list:
+            query = {"scope_id": {"$in": [scope_id for scope_id in scope_id_list if scope_id]}}
+            items = conn(_type).distinct(filed_name, self.restrict_query(_type, query))
             items_set |= set(items)
 
         return self.send_file(items_set, _type)
